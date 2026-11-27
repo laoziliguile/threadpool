@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(threadpool
-	VERSION 0.3.0
+	VERSION 0.4.0
 	DESCRIPTION "A small header-only C++17 thread pool (fixed / cached modes, futures, graceful shutdown)"
 	LANGUAGES CXX)
 

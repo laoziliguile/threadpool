@@ -2,6 +2,15 @@
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`MAJOR.MINOR.PATCH`。
 
+## [0.4.0] - 2026-11-27
+
+### 新增
+
+- `shutdown()`：显式关闭线程池——停止接单，等队列里剩下的任务执行完再回收所有线程；幂等，未启动也可调用。
+- `wait()`：等待当前已提交的任务全部执行完，不关闭线程池，返回后仍可继续提交。
+- 新增 `runningTaskSize_`（正在执行的任务数）与 `idleCond_` 条件变量支撑上述语义；`start()` 在 `shutdown()` 之后抛 `std::logic_error`。
+- 新增 `tests/lifecycle_api_test.cpp`，CTest 用例增至 9 个。
+
 ## [0.3.0] - 2026-11-27
 
 ### 工程化

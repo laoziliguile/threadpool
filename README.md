@@ -12,9 +12,10 @@
 - **任意可调用对象**：lambda、函数指针、成员函数指针、`std::function`、带移动语义的参数都支持。
 - **返回值语义完整**：支持 `void`、引用返回（`std::future<int&>`）、不可默认构造的返回类型。
 - **明确的错误语义**：队列满、未启动、重复配置都会抛异常（见下表），不会静默失败。
-- **优雅关闭**：析构会先停止接单，再让 worker 把队列里已有的任务执行完。
+- **优雅关闭**：`shutdown()` 先停止接单，再让 worker 把队列里已有的任务执行完；析构等价于 `shutdown()`。
+  `wait()` 只等已提交的任务跑完，不关闭池子，返回后还能继续提交。
 - **线程安全**：所有共享状态由 `taskQueMtx_` 保护；计数不再使用"看起来安全"的裸原子变量。
-- **可体检**：CTest 8 项回归 + ThreadSanitizer 脚本（见 [tests/tsan/README.md](tests/tsan/README.md)）。
+- **可体检**：CTest 9 项回归 + ThreadSanitizer 脚本（见 [tests/tsan/README.md](tests/tsan/README.md)）。
 
 ## 快速开始
 
@@ -30,7 +31,11 @@ int main()
         return a + b;
     }, 1, 2);
 
-    return f.get() == 3 ? 0 : 1;
+    pool.wait();                                     // 等已提交的任务跑完；池子还能继续用
+    int v = f.get();
+
+    pool.shutdown();                                 // 显式关闭：排空队列并回收线程（析构也会做）
+    return v == 3 ? 0 : 1;
 }
 ```
 
@@ -100,6 +105,8 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 | `void setMode(PoolMode)` | `MODE_FIXED`（默认）/ `MODE_CACHED`；启动后调用抛 `std::logic_error` |
 | `void setTaskQueMaxThreshHold(size_t)` | 任务队列上限；启动后调用抛 `std::logic_error` |
 | `void setThreadSizeThreshHold(size_t)` | cached 模式的线程数上限；启动后调用抛 `std::logic_error` |
+| `void shutdown()` | 显式关闭：停止接单，把队列里剩下的任务执行完后回收所有线程；幂等，未启动也可调用 |
+| `void wait()` | 等待当前已提交的任务全部执行完，不关闭线程池；返回后仍可继续 `submitTask` |
 
 常量：`TASK_MAX_THRESHHOLD = 2`（示例值，生产环境应调大）、`THREAD_MAX_THRESHHOLD = 1024`、`THREAD_MAX_IDLE_TIME = 60s`。
 
@@ -111,11 +118,13 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 | 未启动 / 已停止时提交 | 抛 `std::runtime_error("submitTask: thread pool is not running")` |
 | `start(n <= 0)` | 抛 `std::invalid_argument("start: thread count must be positive")` |
 | 启动后调用 setter | 抛 `std::logic_error("<setter>: the pool has already started")` |
+| 已 `shutdown()` 后再 `start()` | 抛 `std::logic_error("start: the pool has been shut down")` |
 
 ## 设计说明
 
-- **一把锁 + 三个条件变量**：`taskQueMtx_` 保护任务队列与所有计数；`notEmpty_` 唤醒空闲 worker，
-  `notFull_` 唤醒被队列满挡住的提交者，`exitCond_` 让析构等待所有 worker 退出。
+- **一把锁 + 四个条件变量**：`taskQueMtx_` 保护任务队列与所有计数；`notEmpty_` 唤醒空闲 worker，
+  `notFull_` 唤醒被队列满挡住的提交者，`exitCond_` 让 `shutdown()` / 析构等待所有 worker 退出，
+  `idleCond_` 让 `wait()` 等“队列空且没有任务正在执行”。
 - **通知持锁**：`notify_all()` 一律在锁内发出。MinGW 8.1 的 winpthreads 在"通知不持锁 + waiter 正在挂起"
   的并发窗口里会卡死（本项目实际踩过），锁内通知是保守且正确的选择。
 - **日志单独一把锁**：`logLine()` 用独立的 `logMutex` 保证整行原子，且绝不在持有 `taskQueMtx_` 时调用，
@@ -126,12 +135,13 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 ## 已知限制
 
 - 不支持"析构与 `submitTask` 并发"：对象生命周期由调用方保证（测试里也是先 `join` 提交线程再销毁池子）。
+- `shutdown()` / `wait()` 不能在任务函数内部调用：它们要等自己所在的 worker 结束，会自等待死锁。
 - 队列满是非阻塞语义（1 秒超时后抛异常），不提供背压等待。
 - 没有优先级、定时任务、任务取消与 work stealing —— 见下面的路线图。
 
 ## 路线图
 
-- [ ] `shutdown()` / `wait()` 显式生命周期接口（目前只有析构隐式关闭）
+- [x] `shutdown()` / `wait()` 显式生命周期接口（0.4.0 完成）
 - [ ] `wait_all` / 任务组 / `parallel_for`
 - [ ] 定时任务 `submit_after(delay, f)`
 - [ ] 任务取消（C++20 `std::stop_token` 或自定义 cancel token）

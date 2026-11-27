@@ -125,29 +125,18 @@ public:
 		, curThreadSize_(0)
 		, idleThreadSize_(0)
 		, taskSize_(0)
+		, runningTaskSize_(0)
 		, taskQueMaxThreshHold_(TASK_MAX_THRESHHOLD)
 		, poolMode_(PoolMode::MODE_FIXED)
 		, isPoolRunning_(false)
+		, shutdownDone_(false)
 	{}
 
-	// 线程池析构
-	// 关停顺序：在锁内置停止标志 -> 唤醒所有等待者 -> 等全部线程退出。
-	// 标志必须和任务队列的读写用同一把锁：否则提交线程可能刚检查完"还在运行"，
-	// 析构已经看到 threads_ 为空返回，提交线程随后又建了一个新线程（访问已销毁的对象）。
-	// 工作线程只在"已停止 + 队列空"时才退出，所以析构会把队列里剩下的任务执行完。
+	// 线程池析构：等价于 shutdown()，把队列里剩下的任务执行完再回收所有工作线程。
+	// 关停的顺序和原因见 shutdown() 的注释。
 	~ThreadPool()
 	{
-		std::unique_lock<std::mutex> lock(taskQueMtx_);
-
-		isPoolRunning_ = false;
-
-		// 唤醒等待任务的线程（让它们看到停止标志后退出）
-		// 也唤醒可能卡在"队列满"上的提交线程（它们醒来会抛异常，而不是继续往队列里塞任务）
-		notEmpty_.notify_all();
-		notFull_.notify_all();
-
-		// 等待线程池里面所有的线程返回  有两种状态：阻塞 & 正在执行任务中
-		exitCond_.wait(lock, [this]()->bool {return threads_.size() == 0; });
+		shutdown();
 	}
 
 	// 设置线程池的工作模式
@@ -273,19 +262,22 @@ public:
 			throw std::invalid_argument("start: thread count must be positive");
 		}
 
-		// 防止重复启动（也防止两个线程同时进来启动两次）：
-		// 第二次 start 会用新的 id 建一批永远不会被启动的 Thread 对象，
-		// 它们永远不会执行 threadFunc、永远不会 erase 自己，
-		// 析构时 exitCond_ 永远等不到 threads_ 清空 -> 永久挂死
-		bool expected = false;
-		if (!isPoolRunning_.compare_exchange_strong(expected, true))
-		{
-			return;
-		}
-
 		// 线程列表和计数都归 taskQueMtx_ 管：cached 模式下 submitTask 也会往 threads_ 里加线程，
 		// 不持锁改 threads_ 就可能和它并发插入/遍历。新线程会先卡在这把锁上，等 start 返回才开始跑。
 		std::lock_guard<std::mutex> lock(taskQueMtx_);
+
+		// 已经 shutdown 过的池子不能再启动：关停时 worker 已全部退出、threads_ 已清空，
+		// 允许关了再开就得重新定义这批线程的生命周期，不如直接拒绝。
+		if (shutdownDone_)
+			throw std::logic_error("start: the pool has been shut down");
+
+		// 防止重复启动（也防止两个线程同时进来启动两次）：
+		// 第二次 start 会再建一批线程，并把初始线程数和 curThreadSize_ 重置，线程数直接翻倍。
+		// 这里持锁判断，并发的两个 start 也只有一个能进来。
+		if (isPoolRunning_)
+			return;
+
+		isPoolRunning_ = true;
 
 		// 记录初始线程个数
 		initThreadSize_ = initThreadSize;
@@ -324,6 +316,49 @@ public:
 			curThreadSize_++;   // 只有真正跑起来的线程才算进总数
 			idleThreadSize_++;  // 记录初始空闲线程的数量
 		}
+	}
+
+	// 显式关闭线程池：不再接收新任务，把队列里剩下的任务执行完，再回收所有工作线程。
+	// 幂等：重复调用、以及从未 start 过的池子都可以安全调用。
+	// 注意：不能在任务函数内部调用——它要等所有工作线程退出，而调用者自己就是其中一个。
+	void shutdown()
+	{
+		std::unique_lock<std::mutex> lock(taskQueMtx_);
+
+		// 已经关闭过：如果另一个线程正在执行 shutdown，就陪它一起等到线程退干净
+		if (shutdownDone_)
+		{
+			exitCond_.wait(lock, [this]() -> bool { return threads_.empty(); });
+			return;
+		}
+
+		// 先置停止标志，再唤醒所有等待者。标志必须和任务队列用同一把锁：
+		// 否则提交线程可能刚检查完"还在运行"，这里已经看到 threads_ 为空返回，
+		// 提交线程随后又建了一个新线程（访问已销毁的对象）。
+		shutdownDone_ = true;
+		isPoolRunning_ = false;
+
+		// notEmpty_：worker 看到停止标志后，把队列里剩下的任务取完再退出
+		// notFull_：卡在队列满上的提交者醒来后看到停止标志，抛异常
+		// idleCond_：wait() 的等待者直接返回
+		notEmpty_.notify_all();
+		notFull_.notify_all();
+		idleCond_.notify_all();
+
+		// worker 只在"已停止 + 队列空"时退出，所以 threads_ 清空
+		// 等价于队列里的任务全部执行完、所有线程都已退出
+		exitCond_.wait(lock, [this]() -> bool { return threads_.empty(); });
+	}
+
+	// 等待当前已经提交的任务全部执行完（队列为空，且没有任务正在执行）。
+	// 不停止线程池：wait() 返回后仍然可以继续 submitTask。
+	// 没启动或已经 shutdown 时立即返回（此时没有任务会被执行）。
+	void wait()
+	{
+		std::unique_lock<std::mutex> lock(taskQueMtx_);
+		idleCond_.wait(lock, [this]() -> bool {
+			return !isPoolRunning_ || (taskQue_.empty() && runningTaskSize_ == 0);
+		});
 	}
 
 	ThreadPool(const ThreadPool&) = delete;
@@ -423,6 +458,7 @@ private:
 					task = std::move(taskQue_.front());
 					taskQue_.pop();
 					taskSize_--;
+					runningTaskSize_++; // 已出队的任务正在执行，wait() 要把它算作未完成
 
 					// 还有剩余任务的话，通知其它线程来取；
 					// 通知放在锁内：winpthreads 的 cond 实现在 notify 与 wait 并发时
@@ -468,7 +504,9 @@ private:
 			// 决定要不要建新线程，锁外自增会让它读到过期值（cached 模式下就是多建/少建线程）
 			{
 				std::lock_guard<std::mutex> lock(taskQueMtx_);
+				runningTaskSize_--;
 				idleThreadSize_++;
+				idleCond_.notify_all(); // 最后一个任务结束时唤醒 wait()
 			}
 			lastTime = std::chrono::high_resolution_clock().now(); // 更新线程执行完任务的时间
 		}
@@ -495,15 +533,18 @@ private:
 	using Task = std::function<void()>;
 	std::queue<Task> taskQue_; // 任务队列
 	int taskSize_; // 任务的数量（由 taskQueMtx_ 保护）
+	int runningTaskSize_; // 正在执行的任务数量（由 taskQueMtx_ 保护，wait() 用来判断还有没有任务在跑）
 	int taskQueMaxThreshHold_;  // 任务队列数量上限阈值
 
 	std::mutex taskQueMtx_; // 保证任务队列的线程安全
 	std::condition_variable notFull_; // 表示任务队列不满
 	std::condition_variable notEmpty_; // 表示任务队列不空
 	std::condition_variable exitCond_; // 等到线程资源全部回收
+	std::condition_variable idleCond_; // wait() 等队列空且没有正在执行的任务
 
 	PoolMode poolMode_; // 当前线程池的工作模式
 	std::atomic_bool isPoolRunning_; // 表示当前线程池的启动状态
+	bool shutdownDone_; // 是否已经显式 shutdown（由 taskQueMtx_ 保护，关停后不允许再 start）
 };
 
 #endif
