@@ -82,7 +82,7 @@ clang ≥ 12 与 GCC 15 的 TSan 都已补上该拦截器，所以同一份源�
 
 - 现在 WSL 默认 `g++` 就是 15.2，直接 `g++ -fsanitize=thread` 即可；也可以 `CXX=g++ bash tests/tsan/run_tsan.sh`。
 - 想切回旧编译器：`sudo update-alternatives --config g++`（还有 `g++-11`）。
-- Windows 那边（MinGW GCC 16.2）不支持 TSan，功能测试仍用 `bash tests/run_tests.sh`。
+- Windows 那边（MinGW GCC 16.2）不支持 TSan，功能测试仍用 `bash scripts/test.sh`（CTest）。
 
 ## 一键体检
 

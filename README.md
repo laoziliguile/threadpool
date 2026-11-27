@@ -84,6 +84,7 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 │   ├── d_series_test.cpp       # 日志与通知不持锁、行为等价
 │   ├── p0_lifecycle_test.cpp   # restart / double start / start(0) / 队列满
 │   ├── b56_types_test.cpp      # 跨 TU 链接 + 各种返回类型
+│   ├── b56_types_lib.cpp       # b56 的第二个翻译单元
 │   ├── support/check.h         # 场景测试共用的小断言工具
 │   └── tsan/                   # TSan 说明与一键脚本
 ├── cmake/threadpoolConfig.cmake.in
