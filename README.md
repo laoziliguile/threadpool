@@ -1,0 +1,142 @@
+# threadpool
+
+一个用 C++17 写的 header-only 线程池：固定 / 动态两种模式，`submitTask` 返回 `std::future`，
+队列满会明确报错而不是静默丢任务，析构时会把已接收的任务排空。
+
+**平台**：Windows（MinGW GCC 16.2 / UCRT）+ Linux（GCC 15.2、Clang 14）均已验证。
+
+## 特性
+
+- **header-only**：只依赖标准库，`include/threadpool/threadpool.h` 一个文件。
+- **两种模式**：`MODE_FIXED`（固定线程数）/ `MODE_CACHED`（任务多时扩容、空闲超时回收）。
+- **任意可调用对象**：lambda、函数指针、成员函数指针、`std::function`、带移动语义的参数都支持。
+- **返回值语义完整**：支持 `void`、引用返回（`std::future<int&>`）、不可默认构造的返回类型。
+- **明确的错误语义**：队列满、未启动、重复配置都会抛异常（见下表），不会静默失败。
+- **优雅关闭**：析构会先停止接单，再让 worker 把队列里已有的任务执行完。
+- **线程安全**：所有共享状态由 `taskQueMtx_` 保护；计数不再使用"看起来安全"的裸原子变量。
+- **可体检**：CTest 8 项回归 + ThreadSanitizer 脚本（见 [tests/tsan/README.md](tests/tsan/README.md)）。
+
+## 快速开始
+
+```cpp
+#include <threadpool/threadpool.h>
+
+int main()
+{
+    ThreadPool pool;
+    pool.start(4);                                   // 4 个 worker
+
+    auto f = pool.submitTask([](int a, int b) {      // 任意可调用对象 + 任意参数
+        return a + b;
+    }, 1, 2);
+
+    return f.get() == 3 ? 0 : 1;
+}
+```
+
+用 CMake 集成（推荐）：
+
+```cmake
+add_subdirectory(third_party/threadpool)   # 或者安装后 find_package(threadpool CONFIG REQUIRED)
+target_link_libraries(myapp PRIVATE threadpool::threadpool)
+```
+
+## 构建与测试
+
+需要 CMake ≥ 3.20 和一个支持 C++17 的编译器。
+
+```bash
+cmake --preset debug          # 配置（Ninja，构建到 build/debug-<系统名>）
+cmake --build --preset debug  # 编译
+ctest --preset debug          # 跑测试
+```
+
+或者一条命令：
+
+```bash
+bash scripts/test.sh          # Debug；传 release / tsan 切换 preset
+```
+
+### ThreadSanitizer
+
+```bash
+cmake --preset tsan
+cmake --build --preset tsan
+ctest --preset tsan
+```
+
+Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（支持 `CXX=g++` 或 `CXX=clang++`）。
+
+> Windows 的 MinGW 不支持 TSan，所以 TSan 体检放到 WSL/Linux 做；Windows 侧用 CTest 跑功能回归。
+
+## 目录结构
+
+```
+.
+├── CMakeLists.txt              # 库目标 + 安装/导出规则
+├── CMakePresets.json           # debug / release / tsan 三套预设
+├── include/threadpool/
+│   └── threadpool.h            # 全部实现（header-only）
+├── examples/
+│   └── demo.cpp                # 示例：5 个任务 + 队列满的拒绝路径
+├── tests/
+│   ├── c_series_test.cpp       # 生命周期 / 计数 / cached 扩缩容
+│   ├── d_series_test.cpp       # 日志与通知不持锁、行为等价
+│   ├── p0_lifecycle_test.cpp   # restart / double start / start(0) / 队列满
+│   ├── b56_types_test.cpp      # 跨 TU 链接 + 各种返回类型
+│   ├── support/check.h         # 场景测试共用的小断言工具
+│   └── tsan/                   # TSan 说明与一键脚本
+├── cmake/threadpoolConfig.cmake.in
+└── scripts/test.sh
+```
+
+## API 摘要
+
+| 接口 | 说明 |
+| --- | --- |
+| `void start(int n = hardware_concurrency())` | 启动 `n` 个 worker；`n <= 0` 抛 `std::invalid_argument`；重复调用直接返回 |
+| `auto submitTask(F, Args&&...) -> std::future<R>` | 提交任务，`R` 由可调用对象推导 |
+| `void setMode(PoolMode)` | `MODE_FIXED`（默认）/ `MODE_CACHED`；启动后调用抛 `std::logic_error` |
+| `void setTaskQueMaxThreshHold(size_t)` | 任务队列上限；启动后调用抛 `std::logic_error` |
+| `void setThreadSizeThreshHold(size_t)` | cached 模式的线程数上限；启动后调用抛 `std::logic_error` |
+
+常量：`TASK_MAX_THRESHHOLD = 2`（示例值，生产环境应调大）、`THREAD_MAX_THRESHHOLD = 1024`、`THREAD_MAX_IDLE_TIME = 60s`。
+
+### 错误语义
+
+| 场景 | 行为 |
+| --- | --- |
+| 队列满（等待 1s 仍无空位） | 抛 `std::runtime_error("submitTask: task queue is full, task rejected")` |
+| 未启动 / 已停止时提交 | 抛 `std::runtime_error("submitTask: thread pool is not running")` |
+| `start(n <= 0)` | 抛 `std::invalid_argument("start: thread count must be positive")` |
+| 启动后调用 setter | 抛 `std::logic_error("<setter>: the pool has already started")` |
+
+## 设计说明
+
+- **一把锁 + 三个条件变量**：`taskQueMtx_` 保护任务队列与所有计数；`notEmpty_` 唤醒空闲 worker，
+  `notFull_` 唤醒被队列满挡住的提交者，`exitCond_` 让析构等待所有 worker 退出。
+- **通知持锁**：`notify_all()` 一律在锁内发出。MinGW 8.1 的 winpthreads 在"通知不持锁 + waiter 正在挂起"
+  的并发窗口里会卡死（本项目实际踩过），锁内通知是保守且正确的选择。
+- **日志单独一把锁**：`logLine()` 用独立的 `logMutex` 保证整行原子，且绝不在持有 `taskQueMtx_` 时调用，
+  避免 I/O 把 worker 串行化。
+- **计数由锁保护**：`curThreadSize_ / idleThreadSize_ / taskSize_` 都是普通 `int`，放在 `taskQueMtx_` 临界区里，
+  不再用"原子但彼此不一致"的写法。
+
+## 已知限制
+
+- 不支持"析构与 `submitTask` 并发"：对象生命周期由调用方保证（测试里也是先 `join` 提交线程再销毁池子）。
+- 队列满是非阻塞语义（1 秒超时后抛异常），不提供背压等待。
+- 没有优先级、定时任务、任务取消与 work stealing —— 见下面的路线图。
+
+## 路线图
+
+- [ ] `shutdown()` / `wait()` 显式生命周期接口（目前只有析构隐式关闭）
+- [ ] `wait_all` / 任务组 / `parallel_for`
+- [ ] 定时任务 `submit_after(delay, f)`
+- [ ] 任务取消（C++20 `std::stop_token` 或自定义 cancel token）
+- [ ] 运行时统计（提交/完成/拒绝数、队列长度快照）
+- [ ] work stealing（多队列，大改）
+
+## 许可
+
+[MIT](LICENSE)

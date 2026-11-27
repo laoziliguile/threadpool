@@ -1,0 +1,215 @@
+--- backup/threadpool_before_concurrency_fix.h	2026-11-26 18:39:40.815552100 +0800
++++ threadpool.h	2026-11-26 18:40:57.398512900 +0800
+@@ -119,31 +119,42 @@
+ 	// 线程池构造
+ 	ThreadPool()
+ 		: initThreadSize_(0)
+-		, taskSize_(0)
+-		, idleThreadSize_(0)
++		, threadSizeThreshHold_(THREAD_MAX_THRESHHOLD)
+ 		, curThreadSize_(0)
++		, idleThreadSize_(0)
++		, taskSize_(0)
+ 		, taskQueMaxThreshHold_(TASK_MAX_THRESHHOLD)
+-		, threadSizeThreshHold_(THREAD_MAX_THRESHHOLD)
+ 		, poolMode_(PoolMode::MODE_FIXED)
+ 		, isPoolRunning_(false)
+ 	{}
+ 
+ 	// 线程池析构
++	// 关停顺序：在锁内置停止标志 -> 唤醒所有等待者 -> 等全部线程退出。
++	// 标志必须和任务队列的读写用同一把锁：否则提交线程可能刚检查完"还在运行"，
++	// 析构已经看到 threads_ 为空返回，提交线程随后又建了一个新线程（访问已销毁的对象）。
++	// 工作线程只在"已停止 + 队列空"时才退出，所以析构会把队列里剩下的任务执行完。
+ 	~ThreadPool()
+ 	{
++		std::unique_lock<std::mutex> lock(taskQueMtx_);
++
+ 		isPoolRunning_ = false;
+ 
+-		// 等待线程池里面所有的线程返回  有两种状态：阻塞 & 正在执行任务中
+-		std::unique_lock<std::mutex> lock(taskQueMtx_);
++		// 唤醒等待任务的线程（让它们看到停止标志后退出）
++		// 也唤醒可能卡在"队列满"上的提交线程（它们醒来会抛异常，而不是继续往队列里塞任务）
+ 		notEmpty_.notify_all();
+-		exitCond_.wait(lock, [&]()->bool {return threads_.size() == 0; });
++		notFull_.notify_all();
++
++		// 等待线程池里面所有的线程返回  有两种状态：阻塞 & 正在执行任务中
++		exitCond_.wait(lock, [this]()->bool {return threads_.size() == 0; });
+ 	}
+ 
+ 	// 设置线程池的工作模式
++	// 启动之后再改会静默失效：线程数量和增长策略已经按旧模式跑起来了。
++	// 悄悄忽略调用方的请求比直接报错更难查，所以启动后拒绝修改。
+ 	void setMode(PoolMode mode)
+ 	{
+ 		if (checkRunningState())
+-			return;
++			throw std::logic_error("setMode: the pool has already started");
+ 		poolMode_ = mode;
+ 	}
+ 
+@@ -151,7 +162,7 @@
+ 	void setTaskQueMaxThreshHold(int threshhold)
+ 	{
+ 		if (checkRunningState())
+-			return;
++			throw std::logic_error("setTaskQueMaxThreshHold: the pool has already started");
+ 		taskQueMaxThreshHold_ = threshhold;
+ 	}
+ 
+@@ -159,7 +170,7 @@
+ 	void setThreadSizeThreshHold(int threshhold)
+ 	{
+ 		if (checkRunningState())
+-			return;
++			throw std::logic_error("setThreadSizeThreshHold: the pool has already started");
+ 		if (poolMode_ == PoolMode::MODE_CACHED)
+ 		{
+ 			threadSizeThreshHold_ = threshhold;
+@@ -185,7 +192,27 @@
+ 
+ 		// 获取锁
+ 		std::unique_lock<std::mutex> lock(taskQueMtx_);
++
++		// 没启动或已经关停：任务塞进去也没人执行（future 永远不 ready），
++		// 而且析构可能已经认为"线程都退出了"。必须在锁内判断——析构是在同一把锁里
++		// 置 isPoolRunning_ = false 的，这里看到 false 就说明它正在回收资源。
++		if (!isPoolRunning_)
++			throw std::runtime_error("submitTask: thread pool is not running");
++
+ 		// 失败时必须抛异常通知调用方：任务根本没有被接收。
+ 		// 不能再造一个"空任务"立刻执行来返回默认值，那样调用方会把默认值当成真实结果（静默丢任务）
+ 		if (!notFull_.wait_for(lock, std::chrono::seconds(1),
+-			[&]()->bool { return taskQue_.size() < (size_t)taskQueMaxThreshHold_; }))
+ 		if (!notFull_.wait_for(lock, std::chrono::seconds(1),
++			[&]()->bool {
++				return !isPoolRunning_ || taskQue_.size() < (size_t)taskQueMaxThreshHold_;
++			}))
+ 		{
+ 			throw std::runtime_error("submitTask: task queue is full, task rejected");
+ 		}
++
++		// 等待会释放锁，这期间线程池可能已经被析构
++		if (!isPoolRunning_)
++			throw std::runtime_error("submitTask: thread pool is not running");
+@@ -207,12 +231,21 @@
+ 			std::cout << ">>> create new thread..." << std::endl;
+ 
+ 			// 创建新的线程对象
+-			auto ptr = std::make_unique<Thread>(std::bind(&ThreadPool::threadFunc, this, std::placeholders::_1));
++			auto ptr = std::make_unique<Thread>([this](int id) { threadFunc(id); });
+ 			int threadId = ptr->getId();
+ 			threads_.emplace(threadId, std::move(ptr));
+-			// 启动线程
+-			threads_[threadId]->start();
+-			// 修改线程个数相关的变量
++			try
++			{
++				threads_.at(threadId)->start();
++			}
++			catch (...)
++			{
++				// 线程起不来：从线程列表里摘掉。否则它永远不会执行 threadFunc、永远不会 erase 自己，
++				// 析构时 exitCond_ 永远等不到 threads_ 清空（永久挂死）
++				threads_.erase(threadId);
++				throw;
++			}
++			// 修改线程个数相关的变量（持锁修改，和取任务/回收线程用同一把锁）
+ 			curThreadSize_++;
+ 			idleThreadSize_++;
+ 		}
+@@ -242,7 +272,14 @@
+ 		{
+ 			return;
+ 		}
++
++		// 线程列表和计数都归 taskQueMtx_ 管：cached 模式下 submitTask 也会往 threads_ 里加线程，
++		// 不持锁改 threads_ 就可能和它并发插入/遍历。新线程会先卡在这把锁上，等 start 返回才开始跑。
++		std::lock_guard<std::mutex> lock(taskQueMtx_);
+ 
+ 		// 记录初始线程个数
+ 		initThreadSize_ = initThreadSize;
+-		curThreadSize_ = initThreadSize;
++		curThreadSize_ = 0;
+ 
+ 		// 创建线程对象，同时记下每个线程真实的 id
+ 		// Thread 的 id 来自全局自增计数器，不保证是 0..initThreadSize-1，
+@@ -262,8 +299,20 @@
+ 		// 启动所有线程
+ 		for (int threadId : threadIds)
+ 		{
+-			threads_.at(threadId)->start(); // 需要去执行一个线程函数
+-			idleThreadSize_++;              // 记录初始空闲线程的数量
++			try
++			{
++				threads_.at(threadId)->start(); // 需要去执行一个线程函数
++			}
++			catch (...)
++			{
++				// 线程起不来（例如系统资源不足）：先把它从线程列表里摘掉，再往上抛。
++				// 留在 map 里的 Thread 永远不会执行 threadFunc、永远不会 erase 自己，
++				// 析构时 exitCond_ 会一直等不到 threads_ 清空（永久挂死）。
++				threads_.erase(threadId);
++				throw;
++			}
++			curThreadSize_++;   // 只有真正跑起来的线程才算进总数
++			idleThreadSize_++;  // 记录初始空闲线程的数量
+ 		}
+ 	}
+ 
+@@ -291,6 +340,9 @@
+ 				// 结束回收掉（超过initThreadSize_数量的线程要进行回收）
+ 				// 当前时间 - 上一次线程执行的时间 > 60s
+ 
++				// 队列空才需要等；已经停止但队列里还有任务时会直接跳过这个 while，
++				// 继续取任务执行——析构等待的是"线程全部退出"，所以剩下的任务会被执行完，
++				// 不会出现任务被静默丢弃、调用方的 future 永远不 ready 的情况。
+ 				// 每一秒中返回一次   怎么区分：超时返回？还是有任务待执行返回
+ 				// 锁 + 双重判断
+ 				while (taskQue_.size() == 0)
+@@ -299,6 +351,9 @@
+ 					if (!isPoolRunning_)
+ 					{
+ 						threads_.erase(threadid); // std::this_thread::getid()
++						// 这个线程此刻是空闲的，退出前把两个计数还回去，否则计数永远比真实线程数大
++						idleThreadSize_--;
++						curThreadSize_--;
+ 						std::cout << "threadid:" << std::this_thread::get_id() << " exit!"
+ 							<< std::endl;
+ 						exitCond_.notify_all();
+@@ -363,7 +418,12 @@
+ 				task(); // 执行function<void()> 
+ 			}
+ 
+-			idleThreadSize_++;
++			// 执行完任务又回到空闲状态。计数必须持锁修改：submitTask 在锁内读 idleThreadSize_
++			// 决定要不要建新线程，锁外自增会让它读到过期值（cached 模式下就是多建/少建线程）
++			{
++				std::lock_guard<std::mutex> lock(taskQueMtx_);
++				idleThreadSize_++;
++			}
+ 			lastTime = std::chrono::high_resolution_clock().now(); // 更新线程执行完任务的时间
+ 		}
+ 	}
+@@ -379,13 +439,16 @@
+ 
+ 	int initThreadSize_;  // 初始的线程数量
+ 	int threadSizeThreshHold_; // 线程数量上限阈值
+-	std::atomic_int curThreadSize_;	// 记录当前线程池里面线程的总数量
+-	std::atomic_int idleThreadSize_; // 记录空闲线程的数量
++	// 下面三个计数由 taskQueMtx_ 保护：读写都在锁内。
++	// 不用 atomic 的原因：它们要和任务队列、线程列表保持一致，
++	// 光有原子性并不能让"读计数 -> 决定要不要建线程 -> 改计数"这组操作整体原子。
++	int curThreadSize_;	// 记录当前线程池里面线程的总数量
++	int idleThreadSize_; // 记录空闲线程的数量
+ 
+ 	// Task任务 =》 函数对象
+ 	using Task = std::function<void()>;
+ 	std::queue<Task> taskQue_; // 任务队列
+-	std::atomic_int taskSize_; // 任务的数量
++	int taskSize_; // 任务的数量（由 taskQueMtx_ 保护）
+ 	int taskQueMaxThreshHold_;  // 任务队列数量上限阈值
+ 
+ 	std::mutex taskQueMtx_; // 保证任务队列的线程安全

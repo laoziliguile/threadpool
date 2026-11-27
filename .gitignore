@@ -1,0 +1,23 @@
+# 构建产物
+build/
+out/
+cmake-build-*/
+*.exe
+*.dll
+*.lib
+*.a
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+
+# 测试产生的临时文件
+tests/bin/
+tests/tsan/bin/
+
+# 编辑器 / 工具
+.vs/
+.vscode/*.log
+CMakeUserPresets.json
+compile_commands.json

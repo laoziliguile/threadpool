@@ -1,0 +1,41 @@
+# 更新日志
+
+本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`MAJOR.MINOR.PATCH`。
+
+## [0.3.0] - 2026-11-27
+
+### 工程化
+
+- 目录重构：`include/threadpool/threadpool.h` + `examples/` + `tests/` + `cmake/`。
+- 引入 CMake：`threadpool::threadpool` INTERFACE 目标、安装与 `find_package(threadpool)` 支持。
+- 测试接入 CTest（8 个用例：c_series、d_series、b56、p0 ×4、demo）。
+- 新增 `CMakePresets.json`（debug / release / tsan）、`scripts/test.sh`、GitHub Actions CI。
+- 补充 README、LICENSE（MIT）、`.clang-format`、`.gitignore`。
+
+## [0.2.0] - 2026-11-26
+
+### 正确性
+
+- 修复重建线程池必崩（线程 id 不连续导致 `threads_[i]` 插入空指针）。
+- 修复同一池重复 `start()` 导致析构永久挂死。
+- 队列满不再静默返回默认值，改为抛 `std::runtime_error`。
+- `start(0)` 抛 `std::invalid_argument`，不再出现永不就绪的 future。
+- 静态 `generateId_` 改为函数内 `static std::atomic_int`，消除多 TU 链接冲突。
+- `submitTask` 用 `TaskBinder` 替代 `std::bind`，支持引用返回、不可默认构造类型与移动语义参数。
+- 析构持锁停止接单、唤醒全部 worker，并等待队列排空。
+- worker 计数（`curThreadSize_ / idleThreadSize_`）改为锁内普通 int，消除计数不一致。
+- 启动后调用 setter 由静默失效改为抛 `std::logic_error`。
+- 修复退出日志与析构的先后顺序导致的 `0xC0000374` 堆损坏。
+
+### 清理
+
+- 日志统一走 `logLine()`，移出任务队列锁，整行原子输出。
+- 删除未使用函数/变量，构建开启 `-Wall -Wextra` 且无告警。
+- 取任务改为 `std::move(taskQue_.front())`。
+
+## [0.1.0] - 2026-11-24
+
+### 初始版本
+
+- 课程版线程池：FIXED / CACHED 两种模式、`submitTask` 返回 `std::future`。
+- 修复源文件编码导致的 Windows 控制台乱码（源文件统一 UTF-8 BOM + 显式字符集参数）。
