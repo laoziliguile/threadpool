@@ -18,6 +18,8 @@
 #include <type_traits>
 #include <chrono>
 #include <string>
+#include <deque>
+#include <exception>
 
 const int TASK_MAX_THRESHHOLD = 2; // INT32_MAX;
 const int THREAD_MAX_THRESHHOLD = 1024;
@@ -348,7 +350,7 @@ public:
 		// worker 只在"已停止 + 队列空"时退出，所以 threads_ 清空
 		// 等价于队列里的任务全部执行完、所有线程都已退出
 		exitCond_.wait(lock, [this]() -> bool { return threads_.empty(); });
-	}
+	} 
 
 	// 等待当前已经提交的任务全部执行完（队列为空，且没有任务正在执行）。
 	// 不停止线程池：wait() 返回后仍然可以继续 submitTask。
@@ -359,6 +361,93 @@ public:
 		idleCond_.wait(lock, [this]() -> bool {
 			return !isPoolRunning_ || (taskQue_.empty() && runningTaskSize_ == 0);
 		});
+	}
+
+	// 并行地对 [begin, end) 中的每个下标执行一次 func(i)，阻塞到全部完成。
+	// chunkSize <= 0 时自动分块：块数约为“线程数 × 4”，块大小至少 1。
+	// 任意一块抛异常时，等其余块都结束后，再把第一个异常重新抛出。
+	// 注意：不能在任务函数内部调用（会等待自己所在的线程，可能自等待死锁）。
+	template <typename Func>
+	void parallel_for(int begin, int end, Func&& func, int chunkSize = 0)
+	{
+		if (begin >= end)
+			return;
+
+		int workers = 1;
+		std::size_t window = 1;
+		{
+			std::lock_guard<std::mutex> lock(taskQueMtx_);
+			if (curThreadSize_ > 0)
+				workers = curThreadSize_;
+			if (taskQueMaxThreshHold_ > 0)
+				window = static_cast<std::size_t>(taskQueMaxThreshHold_);
+		}
+
+		const int total = end - begin;
+		int chunk = chunkSize;
+		if (chunk <= 0)
+		{
+			chunk = total / (workers * 4);
+			if (chunk < 1)
+				chunk = 1;
+		}
+
+		std::deque<std::future<void>> pending;
+		std::exception_ptr firstError;
+
+		// 同时挂起的任务数不超过队列容量：submitTask 在队列满时只等 1 秒就抛异常，
+		// 这里提前回收最早的 future，既不会把队列塞爆，也不需要重试。
+		auto collect = [&firstError](std::future<void>& f) {
+			try
+			{
+				f.get();
+			}
+			catch (...)
+			{
+				if (!firstError)
+					firstError = std::current_exception();
+			}
+		};
+
+		for (int pos = begin; pos < end; pos += chunk)
+		{
+			const int last = (end - pos > chunk) ? pos + chunk : end;
+			try
+			{
+				pending.push_back(submitTask([&func, pos, last]() {
+					for (int i = pos; i < last; ++i)
+						func(i);
+					}));
+			}
+			catch (...)
+			{
+				if (!firstError)
+					firstError = std::current_exception();
+				break; // 提交失败（如池子已停止）：不再投递剩余块
+			}
+
+			while (pending.size() > window)
+			{
+				collect(pending.front());
+				pending.pop_front();
+			}
+		}
+
+		while (!pending.empty())
+		{
+			collect(pending.front());
+			pending.pop_front();
+		}
+
+		if (firstError)
+			std::rethrow_exception(firstError);
+	}
+
+	// 等待若干个 future 完成（只等，不取结果；传入的 future 必须有效）。
+	template <typename... Futures>
+	static void wait_all(Futures&... futures)
+	{
+		(futures.wait(), ...);
 	}
 
 	ThreadPool(const ThreadPool&) = delete;

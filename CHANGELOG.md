@@ -2,6 +2,19 @@
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`MAJOR.MINOR.PATCH`。
 
+## [0.5.0] - 2026-11-30
+
+### 新增
+
+- `parallel_for(begin, end, f, chunkSize = 0)`：把区间切成若干块并行执行，阻塞到全部完成；自动分块时块数约为“线程数 × 4”。
+- `wait_all(f1, f2, ...)`：一次等待多个 future 完成（只等，不取结果）。
+- `parallel_for` 内部按队列容量限制同时挂起的任务数，避免“队列满”异常；任何块抛异常都会等其余块结束后再重新抛出。
+- 新增 `tests/parallel_for_test.cpp`（9 个断言），CTest 用例增至 10 个。
+
+### 变更
+
+- `threadpool.h` 新增 `<deque>`、`<exception>` 依赖。
+
 ## [0.4.0] - 2026-11-27
 
 ### 新增
