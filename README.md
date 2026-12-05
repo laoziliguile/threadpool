@@ -7,7 +7,7 @@
 
 ## 特性
 
-- **header-only**：只依赖标准库，`include/threadpool/threadpool.h` 一个文件。
+- **header-only**：只依赖标准库，公共入口仍然是 `include/threadpool/threadpool.h`（内部按组件拆成多个头文件，见目录结构）。
 - **两种模式**：`MODE_FIXED`（固定线程数）/ `MODE_CACHED`（任务多时扩容、空闲超时回收）。
 - **任意可调用对象**：lambda、函数指针、成员函数指针、`std::function`、带移动语义的参数都支持。
 - **返回值语义完整**：支持 `void`、引用返回（`std::future<int&>`）、不可默认构造的返回类型。
@@ -92,7 +92,14 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 ├── CMakeLists.txt              # 库目标 + 安装/导出规则
 ├── CMakePresets.json           # debug / release / tsan 三套预设
 ├── include/threadpool/
-│   └── threadpool.h            # 全部实现（header-only）
+│   ├── threadpool.h            # 汇总头：保持 #include <threadpool/threadpool.h> 不变
+│   ├── thread_pool.h           # ThreadPool 类声明 + 模板成员（submitTask/parallel_for/wait_all）
+│   ├── task_group.h            # TaskGroup
+│   └── detail/
+│       ├── config.h            # 默认参数常量（队列上限、线程上限、空闲回收时间）
+│       ├── thread.h            # 线程包装（start/detach、全局自增 id）
+│       ├── task_binder.h       # TaskResult / TaskBinder（打包可调用对象与实参）
+│       └── thread_pool_impl.h  # ThreadPool 的非模板成员定义（start/shutdown/wait/threadFunc）
 ├── examples/
 │   └── demo.cpp                # 示例：5 个任务 + 队列满的拒绝路径
 ├── tests/

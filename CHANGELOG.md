@@ -2,6 +2,15 @@
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`MAJOR.MINOR.PATCH`。
 
+## [0.6.1] - 2026-12-05
+
+### 重构
+
+- `threadpool.h` 按组件拆成 7 个头文件：`threadpool.h`（汇总入口）、`thread_pool.h`（ThreadPool 类声明与模板成员）、`task_group.h`（TaskGroup），以及 `detail/{config,thread,task_binder,thread_pool_impl}.h`。
+- `ThreadPool` 的 `start` / `shutdown` / `wait` / `threadFunc` / `logMutex` 定义移到 `detail/thread_pool_impl.h`，类里只保留签名，单文件行数从 735 降到约 330。
+- 公共 include 路径与所有 API 不变，`#include <threadpool/threadpool.h>` 照旧可用。
+- README 目录结构更新。
+
 ## [0.6.0] - 2026-12-05
 
 ### 新增
