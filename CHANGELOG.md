@@ -2,6 +2,20 @@
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`MAJOR.MINOR.PATCH`。
 
+## [0.7.0] - 2026-12-08
+
+### 新增
+
+- `pause()` / `resume()` / `isPaused()`：暂停与恢复。暂停只阻止 worker 取新任务，正在执行的任务会跑完；暂停期间提交的任务照常进入队列，恢复后按提交顺序执行。
+- 暂停中调用 `shutdown()` 会先清掉暂停标志再排空队列，避免 worker 卡在暂停上、析构永远等不到线程退出。
+- 新增 `tests/pause_resume_test.cpp`（8 组断言），CTest 用例增至 12 个。
+
+### 语义
+
+- `pause()` 幂等；线程池未启动或已 `shutdown()` 时抛 `std::logic_error`。
+- `resume()` 幂等；未暂停或已 `shutdown()` 时是空操作。
+- `isPaused()` 需要与 `pause()` / `resume()` 串行使用才可靠（状态读取与其它操作并发时没有额外保证）。
+
 ## [0.6.1] - 2026-12-05
 
 ### 重构

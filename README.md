@@ -16,8 +16,9 @@
   `wait()` 只等已提交的任务跑完，不关闭池子，返回后还能继续提交。
 - **批量并行**：`parallel_for(begin, end, f)` 自动分块并行执行并阻塞到全部完成；`wait_all(f1, f2, ...)` 一次等齐多个 future。
 - **任务组**：`TaskGroup` 把一组任务绑成一次 join 的单元——`group.submit(f, args...)` 随便提交，`group.wait()` 等全部完成并重抛第一个异常；任务组出作用域时也会等（析构即 join）。
+- **暂停 / 恢复**：`pause()` 停止取新任务（正在执行的任务不打断），`resume()` 恢复；暂停期间提交的任务照常入队，恢复后按提交顺序执行。暂停中 `shutdown()` 会先恢复再排空队列，不会丢任务。
 - **线程安全**：所有共享状态由 `taskQueMtx_` 保护；计数不再使用"看起来安全"的裸原子变量。
-- **可体检**：CTest 11 项回归 + ThreadSanitizer 脚本（见 [tests/tsan/README.md](tests/tsan/README.md)）。
+- **可体检**：CTest 12 项回归 + ThreadSanitizer 脚本（见 [tests/tsan/README.md](tests/tsan/README.md)）。
 
 ## 快速开始
 
@@ -125,6 +126,9 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 | `void setThreadSizeThreshHold(size_t)` | cached 模式的线程数上限；启动后调用抛 `std::logic_error` |
 | `void shutdown()` | 显式关闭：停止接单，把队列里剩下的任务执行完后回收所有线程；幂等，未启动也可调用 |
 | `void wait()` | 等待当前已提交的任务全部执行完，不关闭线程池；返回后仍可继续 `submitTask` |
+| `void pause()` | 暂停取新任务：正在执行的任务会跑完，暂停期间提交的任务只入队不执行；幂等；未启动或已 `shutdown()` 时抛 `std::logic_error` |
+| `void resume()` | 恢复取任务，唤醒所有等待中的 worker；幂等；未暂停或已 `shutdown()` 时是空操作 |
+| `bool isPaused() const` | 当前是否处于暂停状态 |
 | `void parallel_for(int begin, int end, F f, int chunkSize = 0)` | 对 `[begin, end)` 的每个下标并行执行 `f(i)`，阻塞到全部完成；`chunkSize <= 0` 时自动分块；异常在全部块结束后重新抛出 |
 | `static void wait_all(Futures&...)` | 等待若干个 future 完成（只等不取结果） |
 | `TaskGroup(pool)` / `group.submit(f, args...)` | 任务组：把一组任务绑成一次 join 的单元，返回值被丢弃；线程安全，可从多个线程同时提交 |

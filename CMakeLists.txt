@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(threadpool
-	VERSION 0.6.1
-	DESCRIPTION "A small header-only C++17 thread pool (fixed / cached modes, futures, task groups, graceful shutdown)"
+	VERSION 0.7.0
+	DESCRIPTION "A small header-only C++17 thread pool (fixed / cached modes, futures, task groups, graceful shutdown, pause/resume)"
 	LANGUAGES CXX)
 
 include(GNUInstallDirs)

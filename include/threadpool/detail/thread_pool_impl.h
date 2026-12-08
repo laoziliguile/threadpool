@@ -85,6 +85,10 @@ inline void ThreadPool::shutdown()
 	shutdownDone_ = true;
 	isPoolRunning_ = false;
 
+	// 关停优先于暂停：清掉暂停标志，否则暂停中的 worker 不取任务，
+	// shutdown 会等一个永远不会被清空的队列（死等）。
+	isPaused_ = false;
+
 	// notEmpty_：worker 看到停止标志后，把队列里剩下的任务取完再退出
 	// notFull_：卡在队列满上的提交者醒来后看到停止标志，抛异常
 	// idleCond_：wait() 的等待者直接返回
@@ -103,6 +107,37 @@ inline void ThreadPool::wait()
 	idleCond_.wait(lock, [this]() -> bool {
 		return !isPoolRunning_ || (taskQue_.empty() && runningTaskSize_ == 0);
 	});
+}
+
+inline void ThreadPool::pause()
+{
+	// 没启动 / 已关停时没有工作线程可暂停，直接报错，避免"暂停成功但根本没生效"
+	std::lock_guard<std::mutex> lock(taskQueMtx_);
+	if (!isPoolRunning_)
+		throw std::logic_error("pause: thread pool is not running");
+
+	// 只改标志：工作线程各自醒来时会重新检查条件，看到暂停就继续睡；
+	// 已经取到任务的线程会把当前任务跑完，这就是"暂停不打断执行中的任务"。
+	isPaused_ = true;
+}
+
+inline void ThreadPool::resume()
+{
+	std::lock_guard<std::mutex> lock(taskQueMtx_);
+	if (!isPaused_)
+		return;
+
+	isPaused_ = false;
+
+	// 队列里可能堆着暂停期间提交的任务，叫醒工作线程开始取。
+	// 和别处一样把 notify 放在锁内（见 submitTask 里关于 winpthreads 的说明）
+	notEmpty_.notify_all();
+}
+
+inline bool ThreadPool::isPaused() const
+{
+	std::lock_guard<std::mutex> lock(taskQueMtx_);
+	return isPaused_;
 }
 
 inline std::mutex& ThreadPool::logMutex()
@@ -132,16 +167,20 @@ inline void ThreadPool::threadFunc(int threadid)
 			// 结束回收掉（超过initThreadSize_数量的线程要进行回收）
 			// 当前时间 - 上一次线程执行的时间 > 60s
 
-			// 队列空才需要等；已经停止但队列里还有任务时会直接跳过这个 while，
-			// 继续取任务执行——析构等待的是"线程全部退出"，所以剩下的任务会被执行完，
+			// 队列空要等；暂停时队列非空也要等 resume()（cached 模式每秒醒一次，顺便做空闲回收）。
+			// 已经停止但队列里还有任务时，会跳出这个 while 继续取任务——
+			// 析构等待的是"线程全部退出"，所以剩下的任务会被执行完，
 			// 不会出现任务被静默丢弃、调用方的 future 永远不 ready 的情况。
-			// 每一秒中返回一次   怎么区分：超时返回？还是有任务待执行返回
-			// 锁 + 双重判断
-			while (taskQue_.size() == 0)
+			while (taskQue_.size() == 0 || isPaused_)
 			{
 				// 线程池要结束，回收线程资源
 				if (!isPoolRunning_)
 				{
+					// 已停止但队列还有任务：忽略暂停标志，先把剩下的任务取完再退出
+					// （shutdown() 会清掉暂停标志，这里只是兜底，避免卡在暂停上永远等）
+					if (taskQue_.size() > 0)
+						break;
+
 					// 这里只做"要退出"的标记，真正的 erase、计数、notify 放到锁外、
 					// 而且放到日志之后做（见下面）：析构函数是用 threads_.empty() 判断
 					// 线程是否全部退出的，只有让 erase 成为本线程的最后一个动作，

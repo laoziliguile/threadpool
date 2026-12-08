@@ -46,6 +46,7 @@ public:
 		, poolMode_(PoolMode::MODE_FIXED)
 		, isPoolRunning_(false)
 		, shutdownDone_(false)
+		, isPaused_(false)
 	{}
 
 	// 线程池析构：等价于 shutdown()，把队列里剩下的任务执行完再回收所有工作线程。
@@ -182,6 +183,17 @@ public:
 	// 没启动或已经 shutdown 时立即返回（此时没有任务会被执行）。
 	void wait();
 
+	// 暂停线程池：工作线程不再从队列里取新任务，正在执行的任务会跑完。
+	// 暂停期间任务照常入队（队列满时仍按 1s 超时规则抛异常），等 resume() 后继续执行。
+	// 幂等；线程池未启动或已经 shutdown 时抛 std::logic_error。
+	void pause();
+
+	// 恢复线程池：唤醒工作线程继续取任务。幂等；没有暂停时调用什么也不做。
+	void resume();
+
+	// 当前是否处于暂停状态
+	bool isPaused() const;
+
 	// 并行地对 [begin, end) 中的每个下标执行一次 func(i)，阻塞到全部完成。
 	// chunkSize <= 0 时自动分块：块数约为“线程数 × 4”，块大小至少 1。
 	// 任意一块抛异常时，等其余块都结束后，再把第一个异常重新抛出。
@@ -314,7 +326,7 @@ private:
 	int runningTaskSize_; // 正在执行的任务数量（由 taskQueMtx_ 保护，wait() 用来判断还有没有任务在跑）
 	int taskQueMaxThreshHold_;  // 任务队列数量上限阈值
 
-	std::mutex taskQueMtx_; // 保证任务队列的线程安全
+	mutable std::mutex taskQueMtx_; // 保证任务队列的线程安全（isPaused() 这类 const 查询也要加锁）
 	std::condition_variable notFull_; // 表示任务队列不满
 	std::condition_variable notEmpty_; // 表示任务队列不空
 	std::condition_variable exitCond_; // 等到线程资源全部回收
@@ -323,6 +335,7 @@ private:
 	PoolMode poolMode_; // 当前线程池的工作模式
 	std::atomic_bool isPoolRunning_; // 表示当前线程池的启动状态
 	bool shutdownDone_; // 是否已经显式 shutdown（由 taskQueMtx_ 保护，关停后不允许再 start）
+	bool isPaused_; // 暂停标志：true 时工作线程不取新任务（由 taskQueMtx_ 保护）
 };
 
 #include "detail/thread_pool_impl.h"
