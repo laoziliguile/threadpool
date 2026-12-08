@@ -59,6 +59,14 @@ add_subdirectory(third_party/threadpool)   # 或者安装后 find_package(thread
 target_link_libraries(myapp PRIVATE threadpool::threadpool)
 ```
 
+示例程序 `examples/demo.cpp` 依次演示提交任务、暂停/恢复、两种关闭策略：
+
+```bash
+cmake --preset debug
+cmake --build --preset debug
+./build/debug-Linux/examples/threadpool_demo     # Windows 是 build\debug-Windows\examples\threadpool_demo.exe
+```
+
 ## 构建与测试
 
 需要 CMake ≥ 3.20 和一个支持 C++17 的编译器。
@@ -103,7 +111,7 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 │       ├── task_binder.h       # TaskResult / TaskBinder（打包可调用对象与实参）
 │       └── thread_pool_impl.h  # ThreadPool 的非模板成员定义（start/shutdown/wait/threadFunc）
 ├── examples/
-│   └── demo.cpp                # 示例：5 个任务 + 队列满的拒绝路径
+│   └── demo.cpp                # 示例：提交任务、暂停/恢复、DRAIN/DISCARD 关闭策略
 ├── tests/
 │   ├── c_series_test.cpp       # 生命周期 / 计数 / cached 扩缩容
 │   ├── d_series_test.cpp       # 日志与通知不持锁、行为等价

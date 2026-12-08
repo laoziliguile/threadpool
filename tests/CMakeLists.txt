@@ -34,5 +34,5 @@ set_tests_properties(c_series d_series b56_types lifecycle_api parallel_for task
 
 if(TARGET threadpool_demo)
 	add_test(NAME demo COMMAND threadpool_demo)
-	set_tests_properties(demo PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "5050" LABELS "smoke")
+	set_tests_properties(demo PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "demo ok" LABELS "smoke")
 endif()

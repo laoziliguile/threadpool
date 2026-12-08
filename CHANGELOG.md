@@ -9,6 +9,7 @@
 - `ShutdownPolicy`：关闭策略。`shutdown()` 默认 `DRAIN`（排空队列，行为与之前一致）；`shutdown(ShutdownPolicy::DISCARD)` 直接丢弃队列里还没开始的任务，正在执行的任务仍会跑完再退出。
 - 被 `DISCARD` 丢弃的任务，其 `future` 以 `broken_promise` 结束：`get()` 抛 `std::future_error`，不会永远阻塞，调用方可以明确知道任务没被执行。
 - 新增 `tests/shutdown_policy_test.cpp`（8 组断言），CTest 用例增至 13 个。
+- 示例程序 `examples/demo.cpp` 重写：依次演示提交任务、暂停/恢复、DRAIN 与 DISCARD 两种关闭策略。
 
 ### 语义
 
