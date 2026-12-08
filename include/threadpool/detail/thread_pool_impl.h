@@ -68,7 +68,7 @@ inline void ThreadPool::start(int initThreadSize)
 	}
 }
 
-inline void ThreadPool::shutdown()
+inline void ThreadPool::shutdown(ShutdownPolicy policy)
 {
 	std::unique_lock<std::mutex> lock(taskQueMtx_);
 
@@ -88,6 +88,17 @@ inline void ThreadPool::shutdown()
 	// 关停优先于暂停：清掉暂停标志，否则暂停中的 worker 不取任务，
 	// shutdown 会等一个永远不会被清空的队列（死等）。
 	isPaused_ = false;
+
+	// DISCARD：把还没被取走的任务整队丢掉。
+	// 每个任务析构时会销毁自己的 packaged_task，对应 future 变成 broken_promise，
+	// 调用方 get() 会抛 std::future_error——这正是"任务被丢弃"该有的可见结果。
+	// 已经取走的任务（runningTaskSize_）管不到，它们会跑完，下面的等待会等它们退出。
+	if (policy == ShutdownPolicy::DISCARD)
+	{
+		std::queue<Task> discarded;
+		taskQue_.swap(discarded);
+		taskSize_ = 0;
+	}
 
 	// notEmpty_：worker 看到停止标志后，把队列里剩下的任务取完再退出
 	// notFull_：卡在队列满上的提交者醒来后看到停止标志，抛异常

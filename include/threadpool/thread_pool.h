@@ -30,6 +30,13 @@ enum class PoolMode
 	MODE_CACHED, // 线程数量可动态增长
 };
 
+// 关闭策略
+enum class ShutdownPolicy
+{
+	DRAIN,   // 排空：先把队列里剩下的任务执行完，再回收线程（默认，析构用的就是它）
+	DISCARD, // 丢弃：队列里还没开始的任务直接丢掉，正在执行的任务仍然跑完
+};
+
 // 线程池类型
 class ThreadPool
 {
@@ -173,10 +180,14 @@ public:
 	// 开启线程池
 	void start(int initThreadSize = std::thread::hardware_concurrency());
 
-	// 显式关闭线程池：不再接收新任务，把队列里剩下的任务执行完，再回收所有工作线程。
-	// 幂等：重复调用、以及从未 start 过的池子都可以安全调用。
+	// 显式关闭线程池：不再接收新任务，再回收所有工作线程。
+	// DRAIN（默认）：先把队列里剩下的任务执行完（和以前、和析构的行为一致）。
+	// DISCARD：队列里还没开始的任务直接丢弃。被丢弃任务的 future 会以
+	//          broken_promise 结束，get() 抛 std::future_error，不会永远等下去；
+	//          已经开始执行的任务不受影响，shutdown 仍然等它们跑完。
+	// 幂等：重复调用、以及从未 start 过的池子都可以安全调用；后到的策略不覆盖先到的。
 	// 注意：不能在任务函数内部调用——它要等所有工作线程退出，而调用者自己就是其中一个。
-	void shutdown();
+	void shutdown(ShutdownPolicy policy = ShutdownPolicy::DRAIN);
 
 	// 等待当前已经提交的任务全部执行完（队列为空，且没有任务正在执行）。
 	// 不停止线程池：wait() 返回后仍然可以继续 submitTask。

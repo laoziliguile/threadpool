@@ -17,8 +17,9 @@
 - **批量并行**：`parallel_for(begin, end, f)` 自动分块并行执行并阻塞到全部完成；`wait_all(f1, f2, ...)` 一次等齐多个 future。
 - **任务组**：`TaskGroup` 把一组任务绑成一次 join 的单元——`group.submit(f, args...)` 随便提交，`group.wait()` 等全部完成并重抛第一个异常；任务组出作用域时也会等（析构即 join）。
 - **暂停 / 恢复**：`pause()` 停止取新任务（正在执行的任务不打断），`resume()` 恢复；暂停期间提交的任务照常入队，恢复后按提交顺序执行。暂停中 `shutdown()` 会先恢复再排空队列，不会丢任务。
+- **关闭策略**：`shutdown(ShutdownPolicy::DRAIN)`（默认）先把队列里剩下的任务执行完；`shutdown(ShutdownPolicy::DISCARD)` 直接丢弃还没开始的任务，对应 future 以 `broken_promise` 结束（`get()` 抛 `std::future_error`），正在执行的任务仍会跑完。
 - **线程安全**：所有共享状态由 `taskQueMtx_` 保护；计数不再使用"看起来安全"的裸原子变量。
-- **可体检**：CTest 12 项回归 + ThreadSanitizer 脚本（见 [tests/tsan/README.md](tests/tsan/README.md)）。
+- **可体检**：CTest 13 项回归 + ThreadSanitizer 脚本（见 [tests/tsan/README.md](tests/tsan/README.md)）。
 
 ## 快速开始
 
@@ -124,7 +125,8 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 | `void setMode(PoolMode)` | `MODE_FIXED`（默认）/ `MODE_CACHED`；启动后调用抛 `std::logic_error` |
 | `void setTaskQueMaxThreshHold(size_t)` | 任务队列上限；启动后调用抛 `std::logic_error` |
 | `void setThreadSizeThreshHold(size_t)` | cached 模式的线程数上限；启动后调用抛 `std::logic_error` |
-| `void shutdown()` | 显式关闭：停止接单，把队列里剩下的任务执行完后回收所有线程；幂等，未启动也可调用 |
+| `void shutdown(ShutdownPolicy policy = DRAIN)` | 显式关闭：停止接单并回收线程。`DRAIN` 先把队列里剩下的任务执行完；`DISCARD` 丢弃队列里还没开始的任务（future 变 `broken_promise`），运行中的任务仍跑完。幂等，未启动也可调用 |
+| `ShutdownPolicy` | `DRAIN`（默认，析构同样用它）/ `DISCARD` |
 | `void wait()` | 等待当前已提交的任务全部执行完，不关闭线程池；返回后仍可继续 `submitTask` |
 | `void pause()` | 暂停取新任务：正在执行的任务会跑完，暂停期间提交的任务只入队不执行；幂等；未启动或已 `shutdown()` 时抛 `std::logic_error` |
 | `void resume()` | 恢复取任务，唤醒所有等待中的 worker；幂等；未暂停或已 `shutdown()` 时是空操作 |

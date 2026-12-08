@@ -2,6 +2,19 @@
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`MAJOR.MINOR.PATCH`。
 
+## [0.8.0] - 2026-12-08
+
+### 新增
+
+- `ShutdownPolicy`：关闭策略。`shutdown()` 默认 `DRAIN`（排空队列，行为与之前一致）；`shutdown(ShutdownPolicy::DISCARD)` 直接丢弃队列里还没开始的任务，正在执行的任务仍会跑完再退出。
+- 被 `DISCARD` 丢弃的任务，其 `future` 以 `broken_promise` 结束：`get()` 抛 `std::future_error`，不会永远阻塞，调用方可以明确知道任务没被执行。
+- 新增 `tests/shutdown_policy_test.cpp`（8 组断言），CTest 用例增至 13 个。
+
+### 语义
+
+- `shutdown()` 幂等；已经关停后再调用（无论什么策略）立即返回，后到的策略不覆盖先到的。
+- 关停时卡在"队列满"上的提交者会收到 `std::runtime_error`（未运行），不会把任务塞进已经没人执行的池子。
+
 ## [0.7.0] - 2026-12-08
 
 ### 新增
