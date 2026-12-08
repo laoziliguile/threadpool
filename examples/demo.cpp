@@ -1,5 +1,5 @@
 ﻿// demo.cpp : 线程池示例程序
-// 依次演示：提交任务并取回结果、暂停/恢复、两种关闭策略（DRAIN / DISCARD）。
+// 依次演示：提交任务并取回结果、暂停/恢复、两种关闭策略（DRAIN / DISCARD）、动态调整线程数。
 //
 
 #include <atomic>
@@ -158,6 +158,22 @@ int main()
 			}
 		}
 		cout << "排队中的 3 个任务：" << dropped << " 个被丢弃，get() 抛 broken_promise" << endl;
+	}
+
+	// 5. 动态调整线程数 ---------------------------------------------------
+	section("5. 动态调整线程数");
+	{
+		ThreadPool pool;
+		pool.setTaskQueMaxThreshHold(64);
+		pool.start(2);
+		cout << "启动后线程数：" << pool.stats().totalThreads << endl;
+
+		pool.resize(5);
+		cout << "resize(5) 后线程数：" << pool.stats().totalThreads << endl;
+
+		pool.resize(2);
+		wait_until([&pool]() { return pool.stats().totalThreads == 2; });
+		cout << "resize(2) 后线程数：" << pool.stats().totalThreads << "（多余的线程空闲退出）" << endl;
 	}
 
 	cout << "\ndemo ok" << endl;

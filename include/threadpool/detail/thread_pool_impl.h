@@ -151,6 +151,54 @@ inline bool ThreadPool::isPaused() const
 	return isPaused_;
 }
 
+inline void ThreadPool::resize(int n)
+{
+	if (n <= 0)
+		throw std::invalid_argument("resize: thread count must be positive");
+
+	std::unique_lock<std::mutex> lock(taskQueMtx_);
+	if (!isPoolRunning_)
+		throw std::logic_error("resize: thread pool is not running");
+
+	// 基准线程数跟着改：cached 模式的自动扩缩、空闲回收都以它为准，
+	// 缩小之后不会又被自动扩回去
+	initThreadSize_ = n;
+	// 显式扩容优先于 cached 模式的上限：把上限抬到至少 n，
+	// 否则之后按负载自动增长时会被旧上限卡住
+	if (threadSizeThreshHold_ < n)
+		threadSizeThreshHold_ = n;
+
+	// 扩容：持锁补建差额线程（和 submitTask 里按需建线程用的是同一把锁）
+	while (curThreadSize_ < n)
+	{
+		auto ptr = std::make_unique<Thread>([this](int id) { threadFunc(id); });
+		int threadId = ptr->getId();
+		threads_.emplace(threadId, std::move(ptr));
+		try
+		{
+			threads_.at(threadId)->start();
+		}
+		catch (...)
+		{
+			threads_.erase(threadId);
+			throw;
+		}
+		curThreadSize_++;
+		idleThreadSize_++;
+	}
+
+	// 缩容：只给空闲线程一个目标，让它们自己退出。
+	// 正在执行任务的线程看不到这个目标（要等任务跑完、回到取任务循环才会检查），
+	// 所以缩容不会打断任务；忙碌期间实际线程数可能暂时高于 n。
+	if (curThreadSize_ > n)
+		shrinkTarget_ = n;
+	else
+		shrinkTarget_ = 0;
+
+	// 唤醒空闲线程检查缩容目标；和别处一样把 notify 放在锁内
+	notEmpty_.notify_all();
+}
+
 inline ThreadPoolStats ThreadPool::stats() const
 {
 	std::lock_guard<std::mutex> lock(taskQueMtx_);
@@ -211,6 +259,19 @@ inline void ThreadPool::threadFunc(int threadid)
 					// 线程是否全部退出的，只有让 erase 成为本线程的最后一个动作，
 					// 才不会出现"析构已经返回、本线程却还在 std::cout 里"的窗口
 					exiting = true;
+					// curThreadSize_ 当场减掉：等到锁外收尾再减的话，
+					// 多个线程会同时看到同一个旧计数，收尾时就会多减
+					curThreadSize_--;
+					break;
+				}
+
+				// resize() 要求缩容：线程数超过目标时，本线程空闲退出。
+				// 同样必须在锁内当场减计数（原因见上），否则多个线程
+				// 按同一个旧计数判断，会把线程数缩到目标以下
+				if (shrinkTarget_ > 0 && curThreadSize_ > shrinkTarget_)
+				{
+					reaped = true;
+					curThreadSize_--;
 					break;
 				}
 
@@ -225,9 +286,11 @@ inline void ThreadPool::threadFunc(int threadid)
 						if (dur.count() >= THREAD_MAX_IDLE_TIME
 							&& curThreadSize_ > initThreadSize_)
 						{
-							// 开始回收当前线程：同样只做标记，
-							// erase/计数/notify 统一放到锁外、日志之后收尾
+							// 开始回收当前线程：只做标记，erase/notify 统一放到锁外、
+							// 日志之后收尾。计数当场减掉：空闲超时的线程可能同时醒来，
+							// 都按同一个旧计数判断就会把线程收得比 initThreadSize_ 还少
 							reaped = true;
+							curThreadSize_--;
 							break;
 						}
 					}
@@ -274,9 +337,13 @@ inline void ThreadPool::threadFunc(int threadid)
 			{
 				std::lock_guard<std::mutex> lock(taskQueMtx_);
 				threads_.erase(threadid);
-				// 这个线程此刻是空闲的，退出前把两个计数还回去，否则计数永远比真实线程数大
+				// 这个线程此刻是空闲的，退出前把空闲计数还回去（curThreadSize_ 在决定退出时已减掉）
 				idleThreadSize_--;
-				curThreadSize_--;
+
+				// 缩容目标已达成：清掉请求，否则之后新补建的线程一空闲就会被当成"多余"的
+				if (shrinkTarget_ > 0 && curThreadSize_ <= shrinkTarget_)
+					shrinkTarget_ = 0;
+
 				exitCond_.notify_all();
 			}
 			return; // 线程函数结束，线程结束

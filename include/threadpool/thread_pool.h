@@ -70,6 +70,7 @@ public:
 		, isPoolRunning_(false)
 		, shutdownDone_(false)
 		, isPaused_(false)
+		, shrinkTarget_(0)
 	{}
 
 	// 线程池析构：等价于 shutdown()，把队列里剩下的任务执行完再回收所有工作线程。
@@ -221,6 +222,14 @@ public:
 	// 当前是否处于暂停状态
 	bool isPaused() const;
 
+	// 运行时动态调整线程总数（固定 / cached 模式都可用）。
+	// - n 大于当前线程数：立刻补建差额线程，显式扩容不受 cached 模式线程上限限制；
+	// - n 小于当前线程数：多余的空闲线程自行退出，正在执行的任务跑完再退；
+	//   忙碌期间实际线程数可能暂时高于 n，等任务做完后收敛；
+	// - n 同时成为 cached 模式自动扩缩的基准线程数，缩小后不会被自动扩回去。
+	// n 必须 >= 1；未启动或已 shutdown 时抛 std::logic_error。
+	void resize(int n);
+
 	// 获取线程池当前的运行状态快照（队列长度、运行中/空闲线程数、累计完成任务数等）。
 	// 在锁内一次性读取，是一次一致的快照；只读，不会打断正在执行的任务。
 	ThreadPoolStats stats() const;
@@ -368,6 +377,7 @@ private:
 	std::atomic_bool isPoolRunning_; // 表示当前线程池的启动状态
 	bool shutdownDone_; // 是否已经显式 shutdown（由 taskQueMtx_ 保护，关停后不允许再 start）
 	bool isPaused_; // 暂停标志：true 时工作线程不取新任务（由 taskQueMtx_ 保护）
+	int shrinkTarget_; // resize() 的缩容目标（0 表示没有缩容请求；由 taskQueMtx_ 保护）
 };
 
 #include "detail/thread_pool_impl.h"
