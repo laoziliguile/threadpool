@@ -1,6 +1,21 @@
-# 更新日志
+﻿# 更新日志
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`MAJOR.MINOR.PATCH`。
+
+## [0.11.0] - 2026-12-08
+
+### 新增
+
+- `ThreadPool::setAutoTune(bool)` / `isAutoTune()`：打开后线程数由线程池自己决定，调用方不再需要计算 `n`。扩容按“待执行 + 正在执行的任务数”补线程（上限 `threadSizeThreshHold_`）；缩容在整个池子空闲 500ms 后逐个回收空闲线程（每 200ms 一个），最低保留 1 个；暂停期间不缩容。
+- `ThreadPoolStats::autoTune`：快照里能看到自动调节是否开启。
+- `setThreadSizeThreshHold()` 改为任何模式都保存线程数上限（原来只在 cached 模式生效），自动调节复用它。
+- 新增 `tests/auto_tune_test.cpp`（8 组、24 条断言），CTest 用例增至 16 个；示例新增第 6 段演示自动调节。
+
+### 语义
+
+- `setAutoTune` 启动前后都可以调用，运行中切换在一个采样周期内生效。
+- 打开自动调节后 `resize()` 抛 `std::logic_error`：线程数交给池内策略，两套策略互斥。
+- 默认关闭，0.11.0 之前的用法行为完全不变。
 
 ## [0.10.0] - 2026-12-08
 

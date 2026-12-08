@@ -1,4 +1,4 @@
-# threadpool
+﻿# threadpool
 
 一个用 C++17 写的 header-only 线程池：固定 / 动态两种模式，`submitTask` 返回 `std::future`，
 队列满会明确报错而不是静默丢任务，析构时会把已接收的任务排空。
@@ -19,9 +19,10 @@
 - **暂停 / 恢复**：`pause()` 停止取新任务（正在执行的任务不打断），`resume()` 恢复；暂停期间提交的任务照常入队，恢复后按提交顺序执行。暂停中 `shutdown()` 会先恢复再排空队列，不会丢任务。
 - **关闭策略**：`shutdown(ShutdownPolicy::DRAIN)`（默认）先把队列里剩下的任务执行完；`shutdown(ShutdownPolicy::DISCARD)` 直接丢弃还没开始的任务，对应 future 以 `broken_promise` 结束（`get()` 抛 `std::future_error`），正在执行的任务仍会跑完。
 - **线程安全**：所有共享状态由 `taskQueMtx_` 保护；计数不再使用"看起来安全"的裸原子变量。
-- **可体检**：CTest 15 项回归 + ThreadSanitizer 脚本（见 [tests/tsan/README.md](tests/tsan/README.md)）。
+- **可体检**：CTest 16 项回归 + ThreadSanitizer 脚本（见 [tests/tsan/README.md](tests/tsan/README.md)）。
 - **运行统计**：`stats()` 一次拿到队列长度、运行中/空闲线程数、累计完成任务数以及运行/暂停标志；锁内读取，字段相互一致。
 - **动态线程数**：`resize(n)` 运行时调整线程总数——扩容立刻补建，缩容让空闲线程自行退出（正在执行的任务不打断），固定 / cached 模式都可用。
+- **自动调节**：`setAutoTune(true)` 后线程数由池内策略决定——活比人多就立刻补线程，整池空闲一段时间后逐个回收，暂停期间不缩容；调用方不需要自己算 `n`。
 
 ## 快速开始
 
@@ -113,7 +114,7 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 │       ├── task_binder.h       # TaskResult / TaskBinder（打包可调用对象与实参）
 │       └── thread_pool_impl.h  # ThreadPool 的非模板成员定义（start/shutdown/wait/threadFunc）
 ├── examples/
-│   └── demo.cpp                # 示例：提交任务、暂停/恢复、动态调整线程数、DRAIN/DISCARD
+│   └── demo.cpp                # 示例：提交任务、暂停/恢复、动态调整线程数、自动调节、DRAIN/DISCARD
 ├── tests/
 │   ├── c_series_test.cpp        # 生命周期 / 计数 / cached 扩缩容
 │   ├── d_series_test.cpp        # 日志与通知不持锁、行为等价
@@ -127,6 +128,7 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 │   ├── shutdown_policy_test.cpp # DRAIN / DISCARD 关闭策略
 │   ├── stats_test.cpp           # 运行统计快照
 │   ├── resize_test.cpp          # 动态线程数（resize）
+│   ├── auto_tune_test.cpp       # 自动调节（setAutoTune）
 │   ├── support/check.h          # 场景测试共用的小断言工具
 │   └── tsan/                    # TSan 说明与一键脚本
 ├── cmake/threadpoolConfig.cmake.in
@@ -148,8 +150,10 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 | `void pause()` | 暂停取新任务：正在执行的任务会跑完，暂停期间提交的任务只入队不执行；幂等；未启动或已 `shutdown()` 时抛 `std::logic_error` |
 | `void resume()` | 恢复取任务，唤醒所有等待中的 worker；幂等；未暂停或已 `shutdown()` 时是空操作 |
 | `bool isPaused() const` | 当前是否处于暂停状态 |
-| `ThreadPoolStats stats() const` | 运行状态快照：队列长度、运行中/空闲/总线程数、累计完成任务数、`isRunning`/`isPaused`；锁内一次性读取，`shutdown()` 后仍可调用 |
-| `void resize(int n)` | 运行时把线程数调整到 `n`：扩容立刻补建；缩容让多余的空闲线程自行退出（正在执行的任务不打断，忙碌期间实际线程数可能暂时高于目标）；同时作为 cached 模式的基准线程数。`n <= 0` 抛 `std::invalid_argument`，未启动或已 `shutdown()` 抛 `std::logic_error` |
+| `ThreadPoolStats stats() const` | 运行状态快照：队列长度、运行中/空闲/总线程数、累计完成任务数、`isRunning`/`isPaused`/`autoTune`；锁内一次性读取，`shutdown()` 后仍可调用 |
+| `void resize(int n)` | 运行时把线程数调整到 `n`：扩容立刻补建；缩容让多余的空闲线程自行退出（正在执行的任务不打断，忙碌期间实际线程数可能暂时高于目标）；同时作为 cached 模式的基准线程数。`n <= 0` 抛 `std::invalid_argument`，未启动或已 `shutdown()` 抛 `std::logic_error`；开启自动调节后调用抛 `std::logic_error` |
+| `void setAutoTune(bool on)` | 打开/关闭自动调节：由线程池按负载自己扩缩线程，不需要调用方传 `n`；启动前后都可以调用，运行中切换在一个采样周期内生效；默认关闭 |
+| `bool isAutoTune() const` | 自动调节是否开启 |
 | `void parallel_for(int begin, int end, F f, int chunkSize = 0)` | 对 `[begin, end)` 的每个下标并行执行 `f(i)`，阻塞到全部完成；`chunkSize <= 0` 时自动分块；异常在全部块结束后重新抛出 |
 | `static void wait_all(Futures&...)` | 等待若干个 future 完成（只等不取结果） |
 | `TaskGroup(pool)` / `group.submit(f, args...)` | 任务组：把一组任务绑成一次 join 的单元，返回值被丢弃；线程安全，可从多个线程同时提交 |

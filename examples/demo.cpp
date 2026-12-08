@@ -1,5 +1,5 @@
 ﻿// demo.cpp : 线程池示例程序
-// 依次演示：提交任务并取回结果、暂停/恢复、两种关闭策略（DRAIN / DISCARD）、动态调整线程数。
+// 依次演示：提交任务并取回结果、暂停/恢复、两种关闭策略（DRAIN / DISCARD）、动态调整线程数、自动调节。
 //
 
 #include <atomic>
@@ -174,6 +174,35 @@ int main()
 		pool.resize(2);
 		wait_until([&pool]() { return pool.stats().totalThreads == 2; });
 		cout << "resize(2) 后线程数：" << pool.stats().totalThreads << "（多余的线程空闲退出）" << endl;
+	}
+
+	// 6. 自动调节线程数（不用自己传 n）-------------------------------------
+	section("6. 自动调节线程数");
+	{
+		ThreadPool pool;
+		pool.setTaskQueMaxThreshHold(64);
+		pool.setThreadSizeThreshHold(8); // 自动调节的线程数上限
+		pool.setAutoTune(true); // 打开后线程数由池内策略自己决定
+		pool.start(1);
+		cout << "start(1) 后线程数：" << pool.stats().totalThreads << endl;
+
+		vector<future<int>> fs;
+		for (int i = 0; i < 6; i++)
+		{
+			fs.push_back(pool.submitTask([](int x) {
+				this_thread::sleep_for(milliseconds(100));
+				return x * x;
+			}, i));
+		}
+		cout << "提交 6 个任务后线程数：" << pool.stats().totalThreads << endl;
+
+		int sum = 0;
+		for (auto& f : fs)
+			sum += f.get();
+		cout << "结果和：" << sum << "，等空闲后线程数会自己缩回来" << endl;
+
+		wait_until([&pool]() { return pool.stats().totalThreads == 1; });
+		cout << "空闲后线程数：" << pool.stats().totalThreads << endl;
 	}
 
 	cout << "\ndemo ok" << endl;

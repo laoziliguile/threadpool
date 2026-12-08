@@ -50,6 +50,7 @@ struct ThreadPoolStats
 	std::uint64_t completedTasks; // 从启动以来执行完成的任务总数（只增不减，shutdown 后仍保留）
 	bool isRunning;               // 是否已启动且还没 shutdown
 	bool isPaused;                // 是否处于暂停状态
+	bool autoTune;                // 是否启用内部自动调节
 };
 
 // 线程池类型
@@ -71,6 +72,9 @@ public:
 		, shutdownDone_(false)
 		, isPaused_(false)
 		, shrinkTarget_(0)
+		, autoTune_(false)
+		, autoTuneLastActive_(std::chrono::steady_clock::now())
+		, autoTuneLastShrink_(std::chrono::steady_clock::now())
 	{}
 
 	// 线程池析构：等价于 shutdown()，把队列里剩下的任务执行完再回收所有工作线程。
@@ -98,15 +102,13 @@ public:
 		taskQueMaxThreshHold_ = threshhold;
 	}
 
-	// 设置线程池cached模式下线程阈值
+	// 设置线程数上限：cached 模式按负载自动扩时用它，自动调节（setAutoTune）也用它。
+	// 固定模式下设置它没有副作用，之后打开自动调节就直接生效。
 	void setThreadSizeThreshHold(int threshhold)
 	{
 		if (checkRunningState())
 			throw std::logic_error("setThreadSizeThreshHold: the pool has already started");
-		if (poolMode_ == PoolMode::MODE_CACHED)
-		{
-			threadSizeThreshHold_ = threshhold;
-		}
+		threadSizeThreshHold_ = threshhold;
 	}
 
 	// 给线程池提交任务
@@ -152,9 +154,14 @@ public:
 		taskQue_.emplace([task]() {(*task)();});
 		taskSize_++;
 
-		// cached模式 任务处理比较紧急 场景：小而快的任务 需要根据任务数量和空闲线程的数量，判断是否需要创建新的线程出来
+		// 自动调节：由池内策略按"任务总数 vs 线程数"自己补线程（见 autoGrowLocked）。
+		// cached 模式保持原来的行为：任务数超过空闲线程数时补一个线程。
 		bool createdThread = false;
-		if (poolMode_ == PoolMode::MODE_CACHED
+		if (autoTune_)
+		{
+			createdThread = (autoGrowLocked() > 0);
+		}
+		else if (poolMode_ == PoolMode::MODE_CACHED
 			&& taskSize_ > idleThreadSize_
 			&& curThreadSize_ < threadSizeThreshHold_)
 		{
@@ -222,12 +229,24 @@ public:
 	// 当前是否处于暂停状态
 	bool isPaused() const;
 
+	// 打开/关闭线程池的自动调节（默认关闭，保持 0.10.0 的行为）。
+	// 打开后由线程池自己决定线程数，调用方不再需要 resize()：
+	// - 扩容：待执行 + 正在执行的任务数超过当前线程数时立即补线程（上限 threadSizeThreshHold_）；
+	// - 缩容：整个池子空闲超过 AUTO_TUNE_IDLE_TIMEOUT_MS 后，每隔 AUTO_TUNE_SHRINK_INTERVAL_MS
+	//   回收一个空闲线程，最低保留 AUTO_TUNE_MIN_THREADS 个；
+	// - 暂停期间不缩容；启动前后都可以调用，运行中切换会在一个采样周期内生效。
+	void setAutoTune(bool on);
+
+	// 自动调节是否开启
+	bool isAutoTune() const;
+
 	// 运行时动态调整线程总数（固定 / cached 模式都可用）。
 	// - n 大于当前线程数：立刻补建差额线程，显式扩容不受 cached 模式线程上限限制；
 	// - n 小于当前线程数：多余的空闲线程自行退出，正在执行的任务跑完再退；
 	//   忙碌期间实际线程数可能暂时高于 n，等任务做完后收敛；
 	// - n 同时成为 cached 模式自动扩缩的基准线程数，缩小后不会被自动扩回去。
 	// n 必须 >= 1；未启动或已 shutdown 时抛 std::logic_error。
+	// 开启自动调节（setAutoTune(true)）后抛 std::logic_error：线程数交给池内策略，两套策略互斥。
 	void resize(int n);
 
 	// 获取线程池当前的运行状态快照（队列长度、运行中/空闲线程数、累计完成任务数等）。
@@ -342,6 +361,9 @@ private:
 	// 定义线程函数
 	void threadFunc(int threadid);
 
+	// 自动调节的扩容：调用者必须持有 taskQueMtx_；返回本次新建的线程数
+	int autoGrowLocked();
+
 	// 检查pool的运行状态
 	bool checkRunningState() const
 	{
@@ -378,6 +400,11 @@ private:
 	bool shutdownDone_; // 是否已经显式 shutdown（由 taskQueMtx_ 保护，关停后不允许再 start）
 	bool isPaused_; // 暂停标志：true 时工作线程不取新任务（由 taskQueMtx_ 保护）
 	int shrinkTarget_; // resize() 的缩容目标（0 表示没有缩容请求；由 taskQueMtx_ 保护）
+
+	// 自动调节的状态（由 taskQueMtx_ 保护）
+	bool autoTune_; // 是否启用内部自动调节
+	std::chrono::steady_clock::time_point autoTuneLastActive_; // 最近一次"有活干"的时间（取到任务或任务完成时更新）
+	std::chrono::steady_clock::time_point autoTuneLastShrink_; // 上一次自动缩容的时间
 };
 
 #include "detail/thread_pool_impl.h"

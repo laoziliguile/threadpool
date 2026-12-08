@@ -66,6 +66,10 @@ inline void ThreadPool::start(int initThreadSize)
 		curThreadSize_++;   // 只有真正跑起来的线程才算进总数
 		idleThreadSize_++;  // 记录初始空闲线程的数量
 	}
+
+	// 自动调节的计时从"启动完成"开始算
+	autoTuneLastActive_ = std::chrono::steady_clock::now();
+	autoTuneLastShrink_ = autoTuneLastActive_;
 }
 
 inline void ThreadPool::shutdown(ShutdownPolicy policy)
@@ -151,6 +155,56 @@ inline bool ThreadPool::isPaused() const
 	return isPaused_;
 }
 
+inline void ThreadPool::setAutoTune(bool on)
+{
+	std::lock_guard<std::mutex> lock(taskQueMtx_);
+	if (autoTune_ == on)
+		return;
+	autoTune_ = on;
+	// 计时重置：刚打开时不要立刻判定"已经空闲很久"
+	autoTuneLastActive_ = std::chrono::steady_clock::now();
+	autoTuneLastShrink_ = autoTuneLastActive_;
+	// 原来不带超时的 wait 需要被叫醒来切换等待方式（带超时的采样循环）
+	notEmpty_.notify_all();
+	notFull_.notify_all();
+}
+
+inline bool ThreadPool::isAutoTune() const
+{
+	std::lock_guard<std::mutex> lock(taskQueMtx_);
+	return autoTune_;
+}
+
+// 自动调节的扩容规则：待执行 + 正在执行的任务数超过当前线程数，说明活比人多，
+// 一次补到够用为止（上限 threadSizeThreshHold_）。
+// 调用者必须持有 taskQueMtx_；返回本次新建的线程数。
+inline int ThreadPool::autoGrowLocked()
+{
+	int created = 0;
+	const std::size_t demand = static_cast<std::size_t>(taskSize_ + runningTaskSize_);
+	while (demand > static_cast<std::size_t>(curThreadSize_)
+		&& curThreadSize_ < threadSizeThreshHold_)
+	{
+		auto ptr = std::make_unique<Thread>([this](int id) { threadFunc(id); });
+		int threadId = ptr->getId();
+		threads_.emplace(threadId, std::move(ptr));
+		try
+		{
+			threads_.at(threadId)->start();
+		}
+		catch (...)
+		{
+			// 线程起不来：摘掉它，否则析构会等不到它 erase 自己（永久挂死）
+			threads_.erase(threadId);
+			throw;
+		}
+		curThreadSize_++;
+		idleThreadSize_++;
+		created++;
+	}
+	return created;
+}
+
 inline void ThreadPool::resize(int n)
 {
 	if (n <= 0)
@@ -159,6 +213,10 @@ inline void ThreadPool::resize(int n)
 	std::unique_lock<std::mutex> lock(taskQueMtx_);
 	if (!isPoolRunning_)
 		throw std::logic_error("resize: thread pool is not running");
+
+	// 线程数已交给池内策略，不允许再手工指定（两套策略同时改线程数只会互相打架）
+	if (autoTune_)
+		throw std::logic_error("resize: auto tune is enabled");
 
 	// 基准线程数跟着改：cached 模式的自动扩缩、空闲回收都以它为准，
 	// 缩小之后不会又被自动扩回去
@@ -210,6 +268,7 @@ inline ThreadPoolStats ThreadPool::stats() const
 	s.completedTasks = completedTaskSize_;
 	s.isRunning = isPoolRunning_;
 	s.isPaused = isPaused_;
+	s.autoTune = autoTune_;
 	return s;
 }
 
@@ -275,23 +334,49 @@ inline void ThreadPool::threadFunc(int threadid)
 					break;
 				}
 
-				if (poolMode_ == PoolMode::MODE_CACHED)
+				if (autoTune_ || poolMode_ == PoolMode::MODE_CACHED)
 				{
-					// 条件变量，超时返回了
-					if (std::cv_status::timeout ==
-						notEmpty_.wait_for(lock, std::chrono::seconds(1)))
+					// 自动调节时用短周期采样；cached 模式沿用 1 秒的检查间隔
+					const auto sample = autoTune_
+						? std::chrono::milliseconds(AUTO_TUNE_SAMPLE_INTERVAL_MS)
+						: std::chrono::seconds(1);
+					if (std::cv_status::timeout == notEmpty_.wait_for(lock, sample))
 					{
-						auto now = std::chrono::high_resolution_clock().now();
-						auto dur = std::chrono::duration_cast<std::chrono::seconds>(now - lastTime);
-						if (dur.count() >= THREAD_MAX_IDLE_TIME
-							&& curThreadSize_ > initThreadSize_)
+						if (autoTune_)
 						{
-							// 开始回收当前线程：只做标记，erase/notify 统一放到锁外、
-							// 日志之后收尾。计数当场减掉：空闲超时的线程可能同时醒来，
-							// 都按同一个旧计数判断就会把线程收得比 initThreadSize_ 还少
-							reaped = true;
-							curThreadSize_--;
-							break;
+							// 自动调节的缩容规则：整个池子完全空闲（没人执行、队列也空）
+							// 且空转超过 AUTO_TUNE_IDLE_TIMEOUT_MS，就逐个回收空闲线程；
+							// 两次回收之间至少隔 AUTO_TUNE_SHRINK_INTERVAL_MS，避免来回抖动。
+							// 暂停期间不缩：暂停是临时状态，恢复后还要干活。
+							const auto now = std::chrono::steady_clock::now();
+							if (!isPaused_
+								&& taskSize_ == 0
+								&& runningTaskSize_ == 0
+								&& curThreadSize_ > AUTO_TUNE_MIN_THREADS
+								&& now - autoTuneLastActive_ >= std::chrono::milliseconds(AUTO_TUNE_IDLE_TIMEOUT_MS)
+								&& now - autoTuneLastShrink_ >= std::chrono::milliseconds(AUTO_TUNE_SHRINK_INTERVAL_MS))
+							{
+								// 和 cached 回收一样：锁内当场减计数，避免多个线程按旧计数多减
+								reaped = true;
+								curThreadSize_--;
+								autoTuneLastShrink_ = now;
+								break;
+							}
+						}
+						else
+						{
+							auto now = std::chrono::high_resolution_clock().now();
+							auto dur = std::chrono::duration_cast<std::chrono::seconds>(now - lastTime);
+							if (dur.count() >= THREAD_MAX_IDLE_TIME
+								&& curThreadSize_ > initThreadSize_)
+							{
+								// 开始回收当前线程：只做标记，erase/notify 统一放到锁外、
+								// 日志之后收尾。计数当场减掉：空闲超时的线程可能同时醒来，
+								// 都按同一个旧计数判断就会把线程收得比 initThreadSize_ 还少
+								reaped = true;
+								curThreadSize_--;
+								break;
+							}
 						}
 					}
 				}
@@ -313,6 +398,7 @@ inline void ThreadPool::threadFunc(int threadid)
 				taskQue_.pop();
 				taskSize_--;
 				runningTaskSize_++; // 已出队的任务正在执行，wait() 要把它算作未完成
+				autoTuneLastActive_ = std::chrono::steady_clock::now(); // 自动调节：有活了
 
 				// 还有剩余任务的话，通知其它线程来取；
 				// 通知放在锁内：winpthreads 的 cond 实现在 notify 与 wait 并发时
@@ -365,6 +451,10 @@ inline void ThreadPool::threadFunc(int threadid)
 			completedTaskSize_++; // 任务真正执行完了才计数（DISCARD 丢掉的任务不算）
 			runningTaskSize_--;
 			idleThreadSize_++;
+			autoTuneLastActive_ = std::chrono::steady_clock::now(); // 自动调节：刚刚干完活
+			// 自动调节：队列里还有积压就补线程（有线程刚空出来，通常不会触发）
+			if (autoTune_)
+				autoGrowLocked();
 			idleCond_.notify_all(); // 最后一个任务结束时唤醒 wait()
 		}
 		lastTime = std::chrono::high_resolution_clock().now(); // 更新线程执行完任务的时间
