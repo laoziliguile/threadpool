@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -37,6 +38,20 @@ enum class ShutdownPolicy
 	DISCARD, // 丢弃：队列里还没开始的任务直接丢掉，正在执行的任务仍然跑完
 };
 
+// 线程池运行状态快照。
+// 由 stats() 在 taskQueMtx_ 锁内一次性读出，字段之间相互一致；
+// 拿到的是"那一刻"的副本，之后线程池继续运行不会影响它。
+struct ThreadPoolStats
+{
+	std::size_t queuedTasks;      // 队列里等待执行的任务数
+	std::size_t runningTasks;     // 正在被工作线程执行的任务数
+	std::size_t idleThreads;      // 空闲等待任务的线程数
+	std::size_t totalThreads;     // 当前工作线程总数
+	std::uint64_t completedTasks; // 从启动以来执行完成的任务总数（只增不减，shutdown 后仍保留）
+	bool isRunning;               // 是否已启动且还没 shutdown
+	bool isPaused;                // 是否处于暂停状态
+};
+
 // 线程池类型
 class ThreadPool
 {
@@ -49,6 +64,7 @@ public:
 		, idleThreadSize_(0)
 		, taskSize_(0)
 		, runningTaskSize_(0)
+		, completedTaskSize_(0)
 		, taskQueMaxThreshHold_(TASK_MAX_THRESHHOLD)
 		, poolMode_(PoolMode::MODE_FIXED)
 		, isPoolRunning_(false)
@@ -205,6 +221,10 @@ public:
 	// 当前是否处于暂停状态
 	bool isPaused() const;
 
+	// 获取线程池当前的运行状态快照（队列长度、运行中/空闲线程数、累计完成任务数等）。
+	// 在锁内一次性读取，是一次一致的快照；只读，不会打断正在执行的任务。
+	ThreadPoolStats stats() const;
+
 	// 并行地对 [begin, end) 中的每个下标执行一次 func(i)，阻塞到全部完成。
 	// chunkSize <= 0 时自动分块：块数约为“线程数 × 4”，块大小至少 1。
 	// 任意一块抛异常时，等其余块都结束后，再把第一个异常重新抛出。
@@ -335,6 +355,7 @@ private:
 	std::queue<Task> taskQue_; // 任务队列
 	int taskSize_; // 任务的数量（由 taskQueMtx_ 保护）
 	int runningTaskSize_; // 正在执行的任务数量（由 taskQueMtx_ 保护，wait() 用来判断还有没有任务在跑）
+	std::uint64_t completedTaskSize_; // 从启动以来执行完成的任务总数（由 taskQueMtx_ 保护，只增不减）
 	int taskQueMaxThreshHold_;  // 任务队列数量上限阈值
 
 	mutable std::mutex taskQueMtx_; // 保证任务队列的线程安全（isPaused() 这类 const 查询也要加锁）

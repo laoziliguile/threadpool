@@ -151,6 +151,20 @@ inline bool ThreadPool::isPaused() const
 	return isPaused_;
 }
 
+inline ThreadPoolStats ThreadPool::stats() const
+{
+	std::lock_guard<std::mutex> lock(taskQueMtx_);
+	ThreadPoolStats s;
+	s.queuedTasks = static_cast<std::size_t>(taskSize_);
+	s.runningTasks = static_cast<std::size_t>(runningTaskSize_);
+	s.idleThreads = static_cast<std::size_t>(idleThreadSize_);
+	s.totalThreads = static_cast<std::size_t>(curThreadSize_);
+	s.completedTasks = completedTaskSize_;
+	s.isRunning = isPoolRunning_;
+	s.isPaused = isPaused_;
+	return s;
+}
+
 inline std::mutex& ThreadPool::logMutex()
 {
 	static std::mutex mtx;
@@ -281,6 +295,7 @@ inline void ThreadPool::threadFunc(int threadid)
 		// 决定要不要建新线程，锁外自增会让它读到过期值（cached 模式下就是多建/少建线程）
 		{
 			std::lock_guard<std::mutex> lock(taskQueMtx_);
+			completedTaskSize_++; // 任务真正执行完了才计数（DISCARD 丢掉的任务不算）
 			runningTaskSize_--;
 			idleThreadSize_++;
 			idleCond_.notify_all(); // 最后一个任务结束时唤醒 wait()

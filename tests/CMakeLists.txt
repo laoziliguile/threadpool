@@ -8,8 +8,9 @@ add_executable(parallel_for_test parallel_for_test.cpp)
 add_executable(task_group_test task_group_test.cpp)
 add_executable(pause_resume_test pause_resume_test.cpp)
 add_executable(shutdown_policy_test shutdown_policy_test.cpp)
+add_executable(stats_test stats_test.cpp)
 
-foreach(target IN ITEMS c_series_test d_series_test b56_types_test p0_lifecycle_test lifecycle_api_test parallel_for_test task_group_test pause_resume_test shutdown_policy_test)
+foreach(target IN ITEMS c_series_test d_series_test b56_types_test p0_lifecycle_test lifecycle_api_test parallel_for_test task_group_test pause_resume_test shutdown_policy_test stats_test)
 	target_link_libraries(${target} PRIVATE threadpool::threadpool)
 	target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
@@ -22,6 +23,7 @@ add_test(NAME parallel_for COMMAND parallel_for_test)
 add_test(NAME task_group COMMAND task_group_test)
 add_test(NAME pause_resume COMMAND pause_resume_test)
 add_test(NAME shutdown_policy COMMAND shutdown_policy_test)
+add_test(NAME stats COMMAND stats_test)
 
 # p0 的四个场景各自是独立的进程行为测试（重复 start、重启池、start(0)、队列满），
 # 拆成四个 CTest 用例，任何一个挂死都会被 TIMEOUT 抓住而不是拖住整包。
@@ -30,7 +32,7 @@ foreach(mode IN ITEMS restart double start0 full)
 	set_tests_properties(p0_${mode} PROPERTIES TIMEOUT 60)
 endforeach()
 
-set_tests_properties(c_series d_series b56_types lifecycle_api parallel_for task_group pause_resume shutdown_policy PROPERTIES TIMEOUT 120 LABELS "integration")
+set_tests_properties(c_series d_series b56_types lifecycle_api parallel_for task_group pause_resume shutdown_policy stats PROPERTIES TIMEOUT 120 LABELS "integration")
 
 if(TARGET threadpool_demo)
 	add_test(NAME demo COMMAND threadpool_demo)

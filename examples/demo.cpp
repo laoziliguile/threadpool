@@ -70,6 +70,11 @@ int main()
 		cout << "1 + ... + 100 = " << sum.get() << endl;
 
 		pool.wait(); // 析构也会等，这里显式写出来说明语义
+
+		ThreadPoolStats s = pool.stats();
+		cout << "stats: 线程 " << s.totalThreads << "，空闲 " << s.idleThreads
+			<< "，队列 " << s.queuedTasks << "，运行中 " << s.runningTasks
+			<< "，完成 " << s.completedTasks << endl;
 	}
 
 	// 2. 暂停 / 恢复 --------------------------------------------------------

@@ -2,6 +2,19 @@
 
 本项目版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)：`MAJOR.MINOR.PATCH`。
 
+## [0.9.0] - 2026-12-08
+
+### 新增
+
+- `ThreadPoolStats` 与 `ThreadPool::stats()`：一次拿到队列长度、正在执行的任务数、空闲/总线程数、累计完成任务数，以及 `isRunning` / `isPaused` 标志。
+- `completedTasks` 只统计真正执行完的任务：`DISCARD` 丢弃的任务不计入；任务内部抛出的异常也算完成（异常由 `future` 重抛）。
+- 新增 `tests/stats_test.cpp`（9 组断言），CTest 用例增至 14 个。
+
+### 语义
+
+- `stats()` 在 `taskQueMtx_` 锁内一次性读取，返回相互一致的快照；查询不阻塞任务执行，`shutdown()` 之后仍可调用。
+- `completedTasks` 单调递增，`shutdown()` 不清零。
+
 ## [0.8.0] - 2026-12-08
 
 ### 新增

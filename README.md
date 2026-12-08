@@ -19,7 +19,8 @@
 - **暂停 / 恢复**：`pause()` 停止取新任务（正在执行的任务不打断），`resume()` 恢复；暂停期间提交的任务照常入队，恢复后按提交顺序执行。暂停中 `shutdown()` 会先恢复再排空队列，不会丢任务。
 - **关闭策略**：`shutdown(ShutdownPolicy::DRAIN)`（默认）先把队列里剩下的任务执行完；`shutdown(ShutdownPolicy::DISCARD)` 直接丢弃还没开始的任务，对应 future 以 `broken_promise` 结束（`get()` 抛 `std::future_error`），正在执行的任务仍会跑完。
 - **线程安全**：所有共享状态由 `taskQueMtx_` 保护；计数不再使用"看起来安全"的裸原子变量。
-- **可体检**：CTest 13 项回归 + ThreadSanitizer 脚本（见 [tests/tsan/README.md](tests/tsan/README.md)）。
+- **可体检**：CTest 14 项回归 + ThreadSanitizer 脚本（见 [tests/tsan/README.md](tests/tsan/README.md)）。
+- **运行统计**：`stats()` 一次拿到队列长度、运行中/空闲线程数、累计完成任务数以及运行/暂停标志；锁内读取，字段相互一致。
 
 ## 快速开始
 
@@ -113,13 +114,19 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 ├── examples/
 │   └── demo.cpp                # 示例：提交任务、暂停/恢复、DRAIN/DISCARD 关闭策略
 ├── tests/
-│   ├── c_series_test.cpp       # 生命周期 / 计数 / cached 扩缩容
-│   ├── d_series_test.cpp       # 日志与通知不持锁、行为等价
-│   ├── p0_lifecycle_test.cpp   # restart / double start / start(0) / 队列满
-│   ├── b56_types_test.cpp      # 跨 TU 链接 + 各种返回类型
-│   ├── b56_types_lib.cpp       # b56 的第二个翻译单元
-│   ├── support/check.h         # 场景测试共用的小断言工具
-│   └── tsan/                   # TSan 说明与一键脚本
+│   ├── c_series_test.cpp        # 生命周期 / 计数 / cached 扩缩容
+│   ├── d_series_test.cpp        # 日志与通知不持锁、行为等价
+│   ├── lifecycle_api_test.cpp   # 启动/关闭/暂停等 API 语义
+│   ├── p0_lifecycle_test.cpp    # restart / double start / start(0) / 队列满
+│   ├── b56_types_test.cpp       # 跨 TU 链接 + 各种返回类型
+│   ├── b56_types_lib.cpp        # b56 的第二个翻译单元
+│   ├── parallel_for_test.cpp    # parallel_for 分块、异常、边界
+│   ├── task_group_test.cpp      # TaskGroup 等待/异常/复用/线程安全
+│   ├── pause_resume_test.cpp    # 暂停/恢复语义
+│   ├── shutdown_policy_test.cpp # DRAIN / DISCARD 关闭策略
+│   ├── stats_test.cpp           # 运行统计快照
+│   ├── support/check.h          # 场景测试共用的小断言工具
+│   └── tsan/                    # TSan 说明与一键脚本
 ├── cmake/threadpoolConfig.cmake.in
 └── scripts/test.sh
 ```
@@ -139,6 +146,7 @@ Linux 上也可以直接用 [tests/tsan/run_tsan.sh](tests/tsan/run_tsan.sh)（�
 | `void pause()` | 暂停取新任务：正在执行的任务会跑完，暂停期间提交的任务只入队不执行；幂等；未启动或已 `shutdown()` 时抛 `std::logic_error` |
 | `void resume()` | 恢复取任务，唤醒所有等待中的 worker；幂等；未暂停或已 `shutdown()` 时是空操作 |
 | `bool isPaused() const` | 当前是否处于暂停状态 |
+| `ThreadPoolStats stats() const` | 运行状态快照：队列长度、运行中/空闲/总线程数、累计完成任务数、`isRunning`/`isPaused`；锁内一次性读取，`shutdown()` 后仍可调用 |
 | `void parallel_for(int begin, int end, F f, int chunkSize = 0)` | 对 `[begin, end)` 的每个下标并行执行 `f(i)`，阻塞到全部完成；`chunkSize <= 0` 时自动分块；异常在全部块结束后重新抛出 |
 | `static void wait_all(Futures&...)` | 等待若干个 future 完成（只等不取结果） |
 | `TaskGroup(pool)` / `group.submit(f, args...)` | 任务组：把一组任务绑成一次 join 的单元，返回值被丢弃；线程安全，可从多个线程同时提交 |
